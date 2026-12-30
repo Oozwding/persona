@@ -17,7 +17,7 @@ import (
 
 func TestBackgroundAgentStop(t *testing.T) {
 	n, parent, dir := subagentTree(t)
-	n.bgScans = map[string]*bgScan{}
+	n.transcriptMetaCache.Scans().Replace(map[string]*bgScan{})
 	path := n.localTranscripts.Paths().Path(parent)
 	writeSubagent(t, dir, "child", `{"toolUseId":"start","requestShape":"background"}`, time.Minute)
 	writeFile(t, path, `{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Agent","id":"start","input":{}}]}}
@@ -98,7 +98,9 @@ func subagentTree(tb testing.TB) (*Node, string, string) {
 	if err := os.WriteFile(tp, []byte("{}\n"), 0o600); err != nil {
 		tb.Fatal(err)
 	}
-	return &Node{home: home}, parent, dir
+	n := &Node{home: home}
+	n.localTranscripts.Paths().Replace(map[string]string{parent: tp}, nil)
+	return n, parent, dir
 }
 
 // writeSubagent writes agent-<id>.jsonl, last touched age ago, and its meta.
@@ -417,6 +419,7 @@ func TestSubagentListsStepsLastToolAndContentTime(t *testing.T) {
 		t.Fatal("write subagent files")
 	}
 	n := &Node{home: home}
+	n.localTranscripts.Paths().Replace(map[string]string{parent: tp}, nil)
 	subs := n.subagents(parent)
 	if len(subs) != 1 {
 		t.Fatalf("listed %+v", subs)
@@ -692,6 +695,7 @@ func TestSubagentHandbackIsNoStep(t *testing.T) {
 		t.Fatal("write subagent files")
 	}
 	n := &Node{home: home}
+	n.localTranscripts.Paths().Replace(map[string]string{parent: tp}, nil)
 	subs := n.subagents(parent)
 	if len(subs) != 1 {
 		t.Fatalf("listed %+v", subs)
