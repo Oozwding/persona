@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -304,10 +305,11 @@ func TestMachineServiceSystemdBuiltinManagerLogFileAndFallbacks(t *testing.T) {
 			},
 		}
 
+		legacyUnit := proto.ServiceID(managerconf.BuiltinSystemdUnits()[1])
 		for _, id := range []proto.ServiceID{
 			"persona-manager-assistant.service",
 			"persona-manager-assistant",
-			"jarvis-manager-assistant.service",
+			legacyUnit,
 		} {
 			res, err := runner.logs(t.Context(), proto.MachineServiceLogsParams{Kind: "systemd", ID: id, Lines: 2})
 			if err != nil {
@@ -319,6 +321,77 @@ func TestMachineServiceSystemdBuiltinManagerLogFileAndFallbacks(t *testing.T) {
 		}
 		if len(showCalls) != 3 || len(catCalls) != 3 || len(journalCalls) != 0 {
 			t.Fatalf("showCalls=%v catCalls=%v journalCalls=%v", showCalls, catCalls, journalCalls)
+		}
+	})
+
+	t.Run("supported symlinked data root resolves root while still opening fixed regular log", func(t *testing.T) {
+		realDataDir := filepath.Join(t.TempDir(), "real-state")
+		logDir := filepath.Join(realDataDir, "managers", "assistant")
+		if err := os.MkdirAll(logDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(logDir, "manager.log"), []byte("s1\ns2\ns3\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		linkedDataDir := filepath.Join(t.TempDir(), ".persona")
+		if err := os.Symlink(realDataDir, linkedDataDir); err != nil {
+			t.Skipf("symlink not supported in this test environment: %v", err)
+		}
+		expectedLog := managerconf.BuiltinLogPath(linkedDataDir)
+
+		var journalCalls int
+		runner := machineServiceRunner{
+			goos:     "linux",
+			dataDir:  linkedDataDir,
+			lookPath: func(bin string) (string, error) { return "/usr/bin/" + bin, nil },
+			run: func(_ context.Context, _ int, name string, args ...string) ([]byte, bool, error) {
+				if name == "systemctl" && len(args) >= 2 {
+					switch args[1] {
+					case "show":
+						return []byte(show241Append), false, nil
+					case "cat":
+						return []byte(catUnit(expectedLog, "")), false, nil
+					}
+				}
+				journalCalls++
+				return []byte("journal-line\n"), false, nil
+			},
+		}
+
+		res, err := runner.logs(t.Context(), proto.MachineServiceLogsParams{
+			Kind:  "systemd",
+			ID:    "persona-manager-assistant.service",
+			Lines: 2,
+		})
+		if err != nil {
+			t.Fatalf("logs error: %v", err)
+		}
+		if res.Source != "file" || res.Content != "s2\ns3" || !res.Truncated || journalCalls != 0 {
+			t.Fatalf("got %#v (journalCalls=%d), want file tail s2\\ns3 truncated=true", res, journalCalls)
+		}
+
+		// Symlinks inside the resolved data root must still be rejected by O_NOFOLLOW.
+		outsideFile := filepath.Join(t.TempDir(), "outside.log")
+		if err := os.WriteFile(outsideFile, []byte("secret-outside\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		logPath := filepath.Join(logDir, "manager.log")
+		if err := os.Remove(logPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, logPath); err != nil {
+			t.Fatal(err)
+		}
+		res, err = runner.logs(t.Context(), proto.MachineServiceLogsParams{
+			Kind:  "systemd",
+			ID:    "persona-manager-assistant.service",
+			Lines: 2,
+		})
+		if err != nil {
+			t.Fatalf("logs(symlinked log) error: %v", err)
+		}
+		if res.Source != "journalctl" || res.Content != "journal-line\n" || journalCalls != 1 {
+			t.Fatalf("symlinked log inside symlinked root = %#v (journalCalls=%d), want fallback to journalctl", res, journalCalls)
 		}
 	})
 

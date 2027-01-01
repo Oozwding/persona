@@ -11,16 +11,26 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// openRegularInRootNoFollow opens a fixed relative path inside rootDir by walking each
-// component with openat(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), without following symlinks
-// on rootDir's final component or any relative component and without blocking on special files.
+// openRegularInRootNoFollow resolves the trusted data directory rootDir (accepting
+// symlinked state roots supported by identity.PrepareHome) and then opens a fixed
+// relative path beneath it by walking each relative component with
+// openat(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), without following symlinks inside
+// rootDir or blocking on special files.
 func openRegularInRootNoFollow(rootDir string, parts ...string) (*os.File, error) {
 	cleanRoot := filepath.Clean(rootDir)
 	if cleanRoot == "" || !filepath.IsAbs(cleanRoot) || len(parts) == 0 {
 		return nil, errors.New("invalid log root")
 	}
+	resolvedRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		return nil, err
+	}
+	resolvedRoot = filepath.Clean(resolvedRoot)
+	if resolvedRoot == "" || !filepath.IsAbs(resolvedRoot) {
+		return nil, errors.New("invalid log root")
+	}
 	const stepFlags = unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
-	fd, err := unix.Open(cleanRoot, stepFlags|unix.O_DIRECTORY, 0)
+	fd, err := unix.Open(resolvedRoot, stepFlags|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -40,5 +50,5 @@ func openRegularInRootNoFollow(rootDir string, parts ...string) (*os.File, error
 		}
 		fd = next
 	}
-	return os.NewFile(uintptr(fd), filepath.Join(append([]string{cleanRoot}, parts...)...)), nil
+	return os.NewFile(uintptr(fd), filepath.Join(append([]string{resolvedRoot}, parts...)...)), nil
 }

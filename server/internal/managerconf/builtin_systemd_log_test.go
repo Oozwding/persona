@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 )
 
 func TestBuiltinSystemdUnitUsesLogFile(t *testing.T) {
@@ -219,6 +222,8 @@ func TestBuiltinSystemdUnitUsesLogFile(t *testing.T) {
 }
 
 func TestBuiltinSystemdUnitFile(t *testing.T) {
+	legacyUnit := compat.LegacyManagerUnit(assistantwire.AssistantID)
+	legacyBase := strings.TrimSuffix(legacyUnit, ".service")
 	for _, tc := range []struct {
 		in   string
 		want string
@@ -226,8 +231,8 @@ func TestBuiltinSystemdUnitFile(t *testing.T) {
 	}{
 		{"persona-manager-assistant.service", "persona-manager-assistant.service", true},
 		{"persona-manager-assistant", "persona-manager-assistant.service", true},
-		{"jarvis-manager-assistant.service", "jarvis-manager-assistant.service", true},
-		{"jarvis-manager-assistant", "jarvis-manager-assistant.service", true},
+		{legacyUnit, legacyUnit, true},
+		{legacyBase, legacyUnit, true},
 		{"personad.service", "", false},
 		{"other.service", "", false},
 	} {

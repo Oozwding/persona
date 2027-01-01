@@ -70,7 +70,7 @@ func TestManagerLogSystemd241AndFallbacks(t *testing.T) {
 		}
 	})
 
-	t.Run("linux falls through to legacy jarvis unit when canonical unit is not-found", func(t *testing.T) {
+	t.Run("linux falls through to legacy manager unit when canonical unit is not-found", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), ".persona")
 		expected := managerconf.BuiltinLogPath(root)
 		m := NewManager(ManagerDeps{SetupServiceEnv: SetupServiceEnv{
