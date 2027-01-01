@@ -358,3 +358,25 @@ func combinedRestrictions(op string, cur, v wireRow) wireRow {
 	}
 	return cur
 }
+
+func TestCursorDeliveredUpdatesModelAndEffort(t *testing.T) {
+	s := testStore(nil)
+	s.StartCursor("cursor-cli-1", "cursor", "/w", "gemini-4-neon", "medium", proto.ModeBypass, true, true, recordwire.SendOrigin{Origin: "main", Known: true}, modelhttp.Source{}, false, nil)
+
+	// Switching to a [1m] context variant on a subsequent turn must update node_model.
+	s.CursorDelivered("cursor-cli-1", "cursor", "/w", "gemini-4-neon[1m]", "high", proto.ModeBypass, true, true, nil)
+	v, ok := s.Get("cursor-cli-1")
+	if !ok {
+		t.Fatal("missing cursor-cli-1 after CursorDelivered")
+	}
+	if v.Model() != "gemini-4-neon[1m]" || v.ModelEffort() != "high" {
+		t.Fatalf("after 1m turn: model=%q effort=%q, want (gemini-4-neon[1m], high)", v.Model(), v.ModelEffort())
+	}
+
+	// A follow-up turn with empty model/effort preserves the recorded [1m] model and effort.
+	s.CursorDelivered("cursor-cli-1", "cursor", "/w", "", "", proto.ModeBypass, false, true, nil)
+	v, _ = s.Get("cursor-cli-1")
+	if v.Model() != "gemini-4-neon[1m]" || v.ModelEffort() != "high" {
+		t.Fatalf("after empty-model turn: model=%q effort=%q, want preserved (gemini-4-neon[1m], high)", v.Model(), v.ModelEffort())
+	}
+}

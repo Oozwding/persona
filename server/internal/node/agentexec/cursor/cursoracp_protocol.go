@@ -55,8 +55,9 @@ var (
 	openCursorACPTransport = openExecCursorACPTransport
 
 	// openCursorACPProbeTransport opens a short-lived ACP transport for model catalog
-	// context-window probing. Defaults to `cursor-agent -f acp` so temp-dir session/new
-	// does not hit Workspace Trust prompts; unit tests override this with fakeACPServer.
+	// context-window probing. Defaults to `cursor-agent -f acp` (catalog.go also falls
+	// back to an already-trusted directory when an untrusted temp dir triggers Workspace
+	// Trust Required); unit tests override this with fakeACPServer.
 	openCursorACPProbeTransport = defaultOpenCursorACPProbeTransport
 )
 

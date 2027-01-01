@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"cmp"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -232,10 +234,146 @@ func cutCursorModelTags(line string) (body string, isCurrent, isDefault bool) {
 	return strings.TrimSpace(line[:open]), isCurrent, isDefault
 }
 
-// cursorACPModelContext summarizes the context-window options reported by Cursor ACP for one base model.
+// cursorACPModelContext summarizes the context-window and parameterized CLI options reported
+// by Cursor ACP for one base model.
 type cursorACPModelContext struct {
-	DefaultWindow int  // default/non-1m window in tokens (e.g. 300_000, 272_000)
-	Has1M         bool // true when ACP offers both a "1m" tier and a smaller tier
+	DefaultWindow   int      // default/non-1m window in tokens (e.g. 300_000, 272_000)
+	Has1M           bool     // true when ACP offers both a "1m" tier and a smaller tier
+	ThoughtConfigID string   // ACP thought_level config option ID (e.g. "reasoning_effort", "reasoning", "effort")
+	ThoughtDefault  string   // ACP default thought_level value (e.g. "high", "medium")
+	ThoughtValues   []string // allowed thought_level option values (e.g. ["low", "medium", "high", "extra-high"])
+	HasFastOption   bool     // true when ACP exposes a "fast" boolean config option
+}
+
+var (
+	cursorACPContextCacheMu sync.RWMutex
+	cursorACPContextCache   = map[string]cursorACPModelContext{}
+)
+
+func rememberCursorACPContexts(contexts map[string]cursorACPModelContext) {
+	if len(contexts) == 0 {
+		return
+	}
+	cursorACPContextCacheMu.Lock()
+	defer cursorACPContextCacheMu.Unlock()
+	for k, v := range contexts {
+		key := strings.ToLower(strings.TrimSpace(k))
+		if key == "" {
+			continue
+		}
+		cp := v
+		cp.ThoughtValues = slices.Clone(v.ThoughtValues)
+		cursorACPContextCache[key] = cp
+	}
+}
+
+func snapshotCursorACPContexts() map[string]cursorACPModelContext {
+	cursorACPContextCacheMu.RLock()
+	defer cursorACPContextCacheMu.RUnlock()
+	if len(cursorACPContextCache) == 0 {
+		return nil
+	}
+	out := make(map[string]cursorACPModelContext, len(cursorACPContextCache))
+	maps.Copy(out, cursorACPContextCache)
+	return out
+}
+
+// TerminalCLIModel translates a Persona Cursor model ID for non-ACP `cursor-agent --model <id>`
+// terminal launches. Cursor's CLI rejects Persona's "[1m]" suffix directly, so when cached ACP
+// catalog metadata describes the model's bracket parameters, this formats Cursor's native
+// parameterized syntax (e.g. "gemini-4-neon[context=1m,reasoning_effort=high]",
+// "gpt-6.2-sol[context=1m,reasoning=high,fast=true]", "aws-bedrock-ergo-1-0[context=1m]").
+// When metadata is unavailable, it safely strips "[1m]" so terminal launches do not exit with
+// "Cannot use this model".
+func TerminalCLIModel(model string) string {
+	return formatCursorTerminalCLIModel(model, snapshotCursorACPContexts())
+}
+
+func formatCursorTerminalCLIModel(model string, contexts map[string]cursorACPModelContext) string {
+	raw := strings.TrimSpace(model)
+	if raw == "" || !strings.HasSuffix(strings.ToLower(raw), proto.OneMillionSuffix) {
+		return raw
+	}
+	trimmed := strings.TrimSpace(proto.TrimModelWindow(raw))
+	if trimmed == "" || len(contexts) == 0 {
+		return trimmed
+	}
+
+	var base, effort string
+	var fast bool
+	mc, ok := contexts[strings.ToLower(trimmed)]
+	if ok {
+		base = trimmed
+	} else {
+		gid, eff, isFast := splitCursorModelVariant(trimmed)
+		candBase := gid
+		if isFast {
+			candBase = strings.TrimSuffix(gid, "-fast")
+		}
+		if m, found := contexts[strings.ToLower(candBase)]; found {
+			mc, ok = m, true
+			base, effort, fast = candBase, eff, isFast
+		}
+	}
+	if !ok || !mc.Has1M {
+		return trimmed
+	}
+
+	params := []string{"context=1m"}
+	if mc.ThoughtConfigID != "" {
+		thoughtVal := resolveCursorTerminalThoughtValue(effort, mc.ThoughtDefault, mc.ThoughtValues)
+		if thoughtVal == "" {
+			// Avoid emitting an incomplete bracket spec that cursor-agent would reject.
+			return trimmed
+		}
+		params = append(params, mc.ThoughtConfigID+"="+thoughtVal)
+	}
+	if mc.HasFastOption {
+		if fast {
+			params = append(params, "fast=true")
+		} else {
+			params = append(params, "fast=false")
+		}
+	}
+	return base + "[" + strings.Join(params, ",") + "]"
+}
+
+func resolveCursorTerminalThoughtValue(effort, def string, allowed []string) string {
+	want := strings.ToLower(strings.TrimSpace(effort))
+	if want == "" {
+		want = strings.ToLower(strings.TrimSpace(def))
+	}
+	if want == "" {
+		return ""
+	}
+	if len(allowed) == 0 {
+		return want
+	}
+	match := func(target string) (string, bool) {
+		for _, v := range allowed {
+			if strings.EqualFold(strings.TrimSpace(v), target) {
+				return strings.TrimSpace(v), true
+			}
+		}
+		return "", false
+	}
+	if v, ok := match(want); ok {
+		return v
+	}
+	switch want {
+	case "xhigh":
+		if v, ok := match("extra-high"); ok {
+			return v
+		}
+		if v, ok := match("extra_high"); ok {
+			return v
+		}
+	case "extra-high", "extra_high":
+		if v, ok := match("xhigh"); ok {
+			return v
+		}
+	}
+	return ""
 }
 
 func parseACPModelContext(opt acpConfigOption) (cursorACPModelContext, bool) {

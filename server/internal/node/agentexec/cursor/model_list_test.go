@@ -2,6 +2,7 @@ package cursor
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -250,5 +251,136 @@ func TestProbeCursorACPContextsAndFallback(t *testing.T) {
 	cancel()
 	if fallback := defaultProbeCursorACPContexts(canceled, t.TempDir(), models); len(fallback) != 0 {
 		t.Fatalf("canceled probe returned %+v, want nil/empty", fallback)
+	}
+}
+
+func TestProbeCursorACPContextsWorkspaceTrustFallback(t *testing.T) {
+	home := t.TempDir()
+	cursorHome := filepath.Join(home, ".cursor")
+	t.Setenv("PERSONA_CURSOR_HOME", cursorHome)
+	untrustedDir := t.TempDir()
+	trustedDir := t.TempDir()
+
+	srv := newFakeACPServer(t, cursorHome, "parameterized", "72345678-1234-4321-8123-1234567890ab")
+	srv.untrustedCwd = untrustedDir
+
+	prevProbe := openCursorACPProbeTransport
+	prevTrusted := probeCursorACPTrustedDirs
+	openCursorACPProbeTransport = func(ctx context.Context, cwd string) (cursorACPTransport, error) {
+		return srv.open(ctx, cwd, "", nil)
+	}
+	probeCursorACPTrustedDirs = func(string) []string {
+		return []string{untrustedDir, filepath.Join(home, "nonexistent"), trustedDir}
+	}
+	t.Cleanup(func() {
+		openCursorACPProbeTransport = prevProbe
+		probeCursorACPTrustedDirs = prevTrusted
+	})
+
+	models := []proto.AgentModel{
+		{ID: "gemini-4-neon", Name: "Gemini Neon", Efforts: []string{"low", "medium", "high", "xhigh"}},
+	}
+	contexts := defaultProbeCursorACPContexts(context.Background(), untrustedDir, models)
+	got, ok := contexts["gemini-4-neon"]
+	if !ok || got.DefaultWindow != 300_000 || !got.Has1M || got.ThoughtConfigID != "reasoning_effort" {
+		t.Fatalf("workspace-trust fallback probed context = (%+v, %v), want 300k/Has1M/reasoning_effort", got, ok)
+	}
+	newEvents := srv.findEvents("session/new")
+	if len(newEvents) != 2 || newEvents[0]["cwd"] != untrustedDir || newEvents[1]["cwd"] != trustedDir {
+		t.Fatalf("session/new fallback sequence = %+v, want [untrustedDir, trustedDir]", newEvents)
+	}
+
+	// Non-trust errors (e.g. auth required) must NOT retry fallback directories.
+	authSrv := newFakeACPServer(t, cursorHome, "auth_required", "82345678-1234-4321-8123-1234567890ab")
+	openCursorACPProbeTransport = func(ctx context.Context, cwd string) (cursorACPTransport, error) {
+		return authSrv.open(ctx, cwd, "", nil)
+	}
+	if got := defaultProbeCursorACPContexts(context.Background(), untrustedDir, models); len(got) != 0 {
+		t.Fatalf("auth_required probe returned %+v, want empty", got)
+	}
+	if authEvents := authSrv.findEvents("session/new"); len(authEvents) > 1 {
+		t.Fatalf("auth_required should not retry trusted dirs, got %d session/new calls", len(authEvents))
+	}
+}
+
+func TestFormatCursorTerminalCLIModel(t *testing.T) {
+	contexts := map[string]cursorACPModelContext{
+		"gemini-4-neon": {
+			DefaultWindow:   300_000,
+			Has1M:           true,
+			ThoughtConfigID: "reasoning_effort",
+			ThoughtDefault:  "high",
+			ThoughtValues:   []string{"low", "medium", "high", "xhigh"},
+		},
+		"gpt-6.2-sol": {
+			DefaultWindow:   272_000,
+			Has1M:           true,
+			ThoughtConfigID: "reasoning",
+			ThoughtDefault:  "high",
+			ThoughtValues:   []string{"low", "medium", "high", "xhigh", "max"},
+			HasFastOption:   true,
+		},
+		"gpt-5.5": {
+			DefaultWindow:   272_000,
+			Has1M:           true,
+			ThoughtConfigID: "reasoning",
+			ThoughtDefault:  "medium",
+			ThoughtValues:   []string{"none", "low", "medium", "high", "extra-high"},
+			HasFastOption:   true,
+		},
+		"muse-spark-1.3": {
+			DefaultWindow:   300_000,
+			Has1M:           true,
+			ThoughtConfigID: "effort",
+			ThoughtDefault:  "high",
+			ThoughtValues:   []string{"minimal", "low", "medium", "high", "xhigh", "max"},
+		},
+		"aws-bedrock-ergo-1-0": {
+			DefaultWindow: 300_000,
+			Has1M:         true,
+		},
+	}
+
+	cases := []struct {
+		in   string
+		ctx  map[string]cursorACPModelContext
+		want string
+	}{
+		{"gemini-4-neon-high[1m]", contexts, "gemini-4-neon[context=1m,reasoning_effort=high]"},
+		{"gemini-4-neon[1m]", contexts, "gemini-4-neon[context=1m,reasoning_effort=high]"},
+		{"gpt-6.2-sol-high[1m]", contexts, "gpt-6.2-sol[context=1m,reasoning=high,fast=false]"},
+		{"gpt-6.2-sol-high-fast[1m]", contexts, "gpt-6.2-sol[context=1m,reasoning=high,fast=true]"},
+		{"gpt-5.5-xhigh[1m]", contexts, "gpt-5.5[context=1m,reasoning=extra-high,fast=false]"},
+		{"gpt-5.5-extra-high-fast[1m]", contexts, "gpt-5.5[context=1m,reasoning=extra-high,fast=true]"},
+		{"muse-spark-1.3-high[1m]", contexts, "muse-spark-1.3[context=1m,effort=high]"},
+		{"aws-bedrock-ergo-1-0[1m]", contexts, "aws-bedrock-ergo-1-0[context=1m]"},
+		// Without cached ACP metadata, safely strip [1m] so cursor-agent does not crash.
+		{"gemini-4-neon-high[1m]", nil, "gemini-4-neon-high"},
+		// Non-1m models pass through untouched.
+		{"gemini-4-neon-high", contexts, "gemini-4-neon-high"},
+		{"", contexts, ""},
+	}
+	for _, tc := range cases {
+		if got := formatCursorTerminalCLIModel(tc.in, tc.ctx); got != tc.want {
+			t.Errorf("formatCursorTerminalCLIModel(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestCursorACPRealLiveCatalogProbeAndTerminalCLI(t *testing.T) {
+	if os.Getenv("PERSONA_REAL_CURSOR_ACP") != "1" {
+		t.Skip("set PERSONA_REAL_CURSOR_ACP=1 to run live cursor-agent catalog probe verification")
+	}
+	untrustedDir := t.TempDir()
+	models := []proto.AgentModel{
+		{ID: "gemini-4-neon", Name: "Gemini Neon", Efforts: []string{"low", "medium", "high", "xhigh"}},
+	}
+	contexts := defaultProbeCursorACPContexts(context.Background(), untrustedDir, models)
+	got, ok := contexts["gemini-4-neon"]
+	if !ok || !got.Has1M || got.DefaultWindow != 300_000 || got.ThoughtConfigID != "reasoning_effort" {
+		t.Fatalf("live probe on %s = (%+v, %v), want 300k/Has1M/reasoning_effort", untrustedDir, got, ok)
+	}
+	if cli := TerminalCLIModel("gemini-4-neon-high[1m]"); cli != "gemini-4-neon[context=1m,reasoning_effort=high]" {
+		t.Fatalf("TerminalCLIModel(gemini-4-neon-high[1m]) = %q, want gemini-4-neon[context=1m,reasoning_effort=high]", cli)
 	}
 }

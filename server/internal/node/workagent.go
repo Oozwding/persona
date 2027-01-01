@@ -244,7 +244,8 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 	start.beforeType(pane, cwd)
 	shells := n.startPaneShells(ctx, launch, created)
 	command := start.baseCommand(launcher)
-	rawCmd := start.wrapVisitor(ctx, workAgentCommandWithSettings(command, program, model, effort, mode, settingsJSON), program)
+	cliModel := cmp.Or(settings.cliModel, model)
+	rawCmd := start.wrapVisitor(ctx, workAgentCommandWithSettings(command, program, cliModel, effort, mode, settingsJSON), program)
 	rawCmd = start.resumeCommand(pane, resumeConv, rawCmd)
 	cmd := classic.WithHerdrAgent(classic.TypedHerdrAgent(launch, herdrName, shells...), rawCmd)
 	cmd = start.commandEnv(ctx, cmd, shells...)
@@ -745,9 +746,11 @@ func (o cursorPaneOwner) Submit(ctx context.Context, id string, req inputwire.Me
 }
 
 // workAgentStartSettings are the resolved command and start-time facts one family needs before the tab is opened.
+// cliModel, when non-empty, overrides the `--model` flag passed to the CLI while keeping model as the
+// Persona-canonical ValidModelID recorded on the session (e.g. Cursor parameterized "[context=1m,...]" CLI flags).
 type workAgentStartSettings struct {
-	model, effort, mode, settingsJSON string
-	autoDegraded                      bool
+	model, cliModel, effort, mode, settingsJSON string
+	autoDegraded                                bool
 }
 
 // workAgentStartOwner owns the family-specific differences of starting a work agent in a fresh herdr pane. The common
@@ -832,10 +835,11 @@ func (o cursorWorkAgentStartOwner) prepare(ctx context.Context, launcher, model,
 	if err != nil {
 		return workAgentStartSettings{}, err
 	}
+	cliModel := cursor.TerminalCLIModel(resolved)
 	mode = cmp.Or(mode, o.n.cursorDefaultPermissionMode())
 	o.n.ensureCursorHooksForLaunch() // cursorhooks.go: the pane reports its conversation from the first event
 	// The concrete model names the effort, so none is recorded beside it.
-	return workAgentStartSettings{model: resolved, mode: mode}, nil
+	return workAgentStartSettings{model: resolved, cliModel: cliModel, mode: mode}, nil
 }
 func (o cursorWorkAgentStartOwner) beforeType(pane, cwd string) {
 	o.n.noteCursorLaunch(pane, cwd, time.Now()) // before the command: only what this Cursor reports counts (cursor_pane.go)
