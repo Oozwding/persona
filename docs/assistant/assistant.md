@@ -256,6 +256,21 @@ uses what it read at startup; new instructions take effect on its next start: af
 
 The manager also checks them right after it starts and every minute (`refreshInstructions`), and writes what differs from what it last gave that computer's directory, so an edit of About me reaches conversations that stay open. On the assistant's computer it checks the assistant's, the health space's and the tracks' directories. On every other online computer it checks only the assistant's own directory, and only while an unarchived conversation runs in it (a direction's lead, for example): a computer without one is never written to. Computers are checked side by side, so one that is slow or fails holds back no other; one that is offline or failed is written on the first round that reaches it. A health or track directory on another computer is still written only when a conversation starts there.
 
+For people asking the assistant or a supervisor to find records in different spaces, `instprep.Workspace`
+uses the directory's tool catalog and intersects the visibility rules for its readers. The same retrieval
+and source-coverage instructions accompany full, compact and indexed variants. A transcript answer must
+identify what was read this turn and disclose missing sources, incomplete pages and stale bodies.
+The main directory retains its role instructions. Ordinary spaces receive no About me text or main
+extension instructions. Their shared procedures come from explicitly marked, verified packaged skills.
+The generated instructions precede the existing `SPACE.md`, including its managed state and user edits.
+
+On refresh the node replaces the directory's shared rules. An already frozen conversation receives the
+current set as a single live snapshot section on its next ordinary turn. Further snapshots send changes
+only. A replacement supersedes removed procedures without rewriting the conversation's frozen opening.
+Guest, visitor and custom-profile sessions do not receive this update. Older nodes keep their existing
+instruction variants and ignore the optional workspace fields. Upgrade both ends for the shared baseline,
+verified excerpts and live refresh.
+
 The node keeps the signed-in connector list and CLI mappings from `assistant.prepare` **per assistant directory** (#5831), resolving symlinks so prepare and the running session use the same key.
 Preparing another directory, or signing a connector out there, leaves this directory's connector permissions and command wrappers intact. Skill synchronization uses the destination directory's list;
 connector CLI calls first identify the assistant process and then check its session directory's list. An unprepared directory has no connector permissions.
@@ -2815,7 +2830,7 @@ operation then read as accepted and the bubble waited for the transcript and wen
   | In doubt | the time ran out, or the link dropped while it went (`relayInDoubt`), and any answer that does not say that nothing was taken (`delivered` other than `none`) in a conversation that was switched | queued | looked for in the conversation, then tried again under the same `once_id` (#10690) |
   | Passes by itself | a node error with no code, `internal`, `node_closed`, a conversation or runtime that is busy, compacting, starting, restarting or away (`RelayBusyCodes`, `RelayWaitCodes`), `agy_mcp_unavailable`, `codex_writer_busy` | queued | stays queued for 24 hours, then ends as refused for good with `undelivered_24h` |
   | The computer is offline | `machine_offline`, also in the shapes the bus and the manager's own computers give it | queued | stays queued until the computer is back |
-  | Somebody puts it right | a launcher that is missing, signed out, not allowed there or at its limit, an outdated computer, a pick or model that can't run, a refusal of an external launcher's connection (`RelaySetupCodes`) | queued | stays queued until that is done |
+  | Somebody puts it right | a launcher that is missing, signed out, not allowed there or at its limit, an outdated computer, a pick or model that can't run, a refusal of an external launcher's connection (`RelaySetupCodes`), or a Codex resume `CODEX_HOME` mismatch (`assistant_start_failed` with `reason: "codex_home_mismatch"`, normalized to `codex_home_mismatch` in `RelayPausedSetupCodes` for N-1 rolling-upgrade compatibility) | queued | stays queued until that is done; `codex_home_mismatch` pauses timer retries completely until the launcher/segment/setup changes or the owner explicitly retries |
   | Gone | the conversation "is gone" | returned | dropped |
   | The manager's own | an error the manager raises without a code (a pick, model or connection that is gone or cannot be read) | returned | stays queued |
   | Refused for good | any other code, `assistant_supervision_runtime` included | returned | leaves delivery once, by its kind (below) |

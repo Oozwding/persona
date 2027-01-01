@@ -865,6 +865,7 @@ go server/internal/extmgr/resultjson core
 go server/internal/extmgr/reviewowner core
 go server/internal/extmgr/sandboxmedia core
 go server/internal/extmgr/settingspatch core
+go server/internal/extmgr/skillrules core
 go server/internal/extmgr/sourcechat core
 go server/internal/extmgr/sourceguard core
 go server/internal/extmgr/sourcesubs core
@@ -1341,6 +1342,7 @@ go server/internal/tmux core
 go server/internal/todocli core
 go server/internal/tokenuse core
 go server/internal/tokenuse/usageparse core
+go server/internal/toolcaps core
 go server/internal/toolcli core
 go server/internal/toolfold core
 go server/internal/toolschema core

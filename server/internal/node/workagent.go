@@ -828,11 +828,11 @@ func (o cursorWorkAgentStartOwner) prepare(ctx context.Context, launcher, model,
 		return workAgentStartSettings{}, sessionexec.Refusal("cursor_1m_terminal_unavailable", err.Error(), nil)
 	}
 	mode = cmp.Or(mode, o.n.cursorDefaultPermissionMode())
-	o.n.ensureCursorHooksForLaunch() // cursorhooks.go: the pane reports its conversation from the first event
+	o.n.cursor.EnsureHooksForLaunch(o.n.cursorHookSettings(), o.n.logf) // the pane reports its conversation from the first event
 	return workAgentStartSettings{model: resolved, cliModel: cliModel, mode: mode}, nil
 }
 func (o cursorWorkAgentStartOwner) beforeType(pane, cwd string) {
-	o.n.noteCursorLaunch(pane, cwd, time.Now()) // before the command: only what this Cursor reports counts (cursor_pane.go)
+	o.n.cursor.NoteLaunch(pane, cwd, time.Now()) // before the command: only what this Cursor reports counts
 }
 func (o cursorWorkAgentStartOwner) beforeFirstMessage(ctx context.Context, pane string) {
 	o.n.waitCursorReady(ctx, pane) // its input box first (workagent_first.go)

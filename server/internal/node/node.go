@@ -440,15 +440,11 @@ type Node struct {
 	ompTranscripts *light.TranscriptCache
 	ompFiles       map[string]string // omp session id -> the session file herdr's omp integration reported (ompresume.go)
 
-	// cursor reads Cursor CLI's conversations under ~/.cursor once the manager turns it on (node.configure
-	// cursor_history, cursor_history.go); off by default.
-	cursor cursorState
+	// cursor owns the Cursor terminal driver's history/watch, pane, approval, hook and assistant-root state. The
+	// manager turns disk history on with node.configure (cursor_history.go); it is off by default.
+	cursor cursor.Local
 	// cursorStarts: how the manager wants new Cursor sessions started (node.configure cursor_acp, cursor_default_permission_mode)
 	cursorStarts cursor.StartSettings
-	// cursorPanes: which conversation each Cursor pane runs and its turn (cursor_pane.go)
-	cursorPanes cursor.PaneStore
-	// cursorAsk: when each open Cursor approval card was first seen (cursorask.go)
-	cursorAsk cursor.AskTracker
 
 	// usageRetried: when a conversation's message was last sent again after its transcript's usage was repaired
 	// (assistant_usage.go): once in a while at most. Under mu; nil until the first.
@@ -1139,8 +1135,8 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	go n.recoverAssistantTasksAfterConfig(ctx, func(id, text string) error { return n.recoverAssistantSend(ctx, id, text) })
 	panes := n.state.Panes()
 	n.panes.RestoreMissing(panes)
-	n.cursor.roots.SetAuthorityReady(true)
-	n.cursor.roots.Restore(n.cursorBridgeHost())
+	n.cursor.SetRootsAuthorityReady(true)
+	n.cursor.RestoreRoots(n.cursorBridgeHost())
 	if n.execution().NoteKeepsRewinds(res.KeepsRewinds) {
 		n.notifySessionsSoon()
 	}
@@ -1285,13 +1281,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if strings.HasPrefix(method, "assistant.segment.") {
 		switch method {
 		case "assistant.segment.turn", "assistant.segment.interrupt":
-			return nodeassistant.W122SegmentInterrupt(n.segmentOps().Turns(n.state, runtimeowner.SessionID), ctx, method, params, n.checkLiveAssistantDir)
+			return nodeassistant.SegmentInterrupt(n.segmentOps().Turns(n.state, runtimeowner.SessionID), ctx, method, params, n.checkLiveAssistantDir)
 		case "assistant.segment.check", "assistant.segment.prepare", "assistant.segment.receipt", "assistant.segment.input", "assistant.segment.retire", "assistant.segment.restore":
 			return n.assistantSegment(ctx, method, params)
 		}
 	}
 	if method == "assistant.send" || method == "session.send" || method == proto.MethodSessionSendUnseen || method == assistantwire.DeviceAssistantAnswerAgain || method == assistantwire.DeviceSessionSendOnce {
-		if err := nodeassistant.W122SegmentSendRefusal(ctx, n.state, params); err != nil {
+		if err := nodeassistant.SegmentSendRefusal(ctx, n.state, params); err != nil {
 			return nil, err
 		}
 	}
@@ -1526,7 +1522,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		ctx = termflow.WithRelay(ctx, p.A2AWakeOnSend, a2aOpt)
-		if err := nodeassistant.W122SegmentSendRefusal(ctx, n.state, params); err != nil {
+		if err := nodeassistant.SegmentSendRefusal(ctx, n.state, params); err != nil {
 			return nil, err
 		}
 		ctx = promptLanguageContext(ctx, params)
@@ -3063,6 +3059,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			CLIs map[string]string `json:"clis"`
 			// PluginSkills are the hub's plugins' skills (nil from a hub without plugins: those kept stay).
 			PluginSkills []assistantskills.PluginSkill `json:"plugin_skills"`
+			nodeproto.WorkspaceInstructions
 			// DenyDirs are the directories (relative to HOME, as Dir) of the tracks the assistant's other
 			// conversations' Read and Edit are denied, each with its track's slug (nodeproto.DenyDirs, healthdeny.go);
 			// nil from a manager that does not send them: the list kept stays.
@@ -3105,15 +3102,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				if err := nodeassistant.SyncExtensionGuideFiles(dir, idx.Guides); err != nil {
 					n.logger.Printf("assistant: extension guides fallback to inline: %v", err)
 				} else {
-					if idx.ClaudeMD != "" {
-						a.ClaudeMD = idx.ClaudeMD
-					}
-					if idx.WorkGuideMD != "" {
-						a.WorkGuideMD = idx.WorkGuideMD
-					}
-					if idx.ViewsGuideMD != "" {
-						a.ViewsGuideMD = idx.ViewsGuideMD
-					}
+					a.ClaudeMD = cmp.Or(idx.ClaudeMD, a.ClaudeMD)
+					a.WorkGuideMD = cmp.Or(idx.WorkGuideMD, a.WorkGuideMD)
+					a.ViewsGuideMD = cmp.Or(idx.ViewsGuideMD, a.ViewsGuideMD)
 					if idx.NonClaude.Full != "" {
 						a.NonClaude = idx.NonClaude
 						nonClaudeMD = a.NonClaude.Full
@@ -3134,10 +3125,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if a.PluginSkills != nil {
 			var err error
 			if need, err = assistantskills.ApplyPlugins(assistantskills.PluginDir(), a.PluginSkills); err != nil {
+				a.WorkspaceRules = nil
 				n.logger.Printf("assistant: plugin skills: %v", err)
 			}
 		}
 		if err := n.preparations.Sync(dir, n.dir, n.home, n.bin, n.logger); err != nil {
+			a.WorkspaceRules = nil
 			n.logger.Printf("assistant: skills: %v", err)
 		} else {
 			workReady := a.WorkGuideMD != "" && assistantskills.WorkGuideReady(dir)
@@ -3153,13 +3146,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				nonClaudeMD = cmp.Or(a.NonClaude.WorkGuide, nonClaudeMD)
 			}
 		}
-		if section, _ := assistantskills.PinnedSection(a.PinnedSkills, n.preparations.Selection(dir)); section != "" {
-			for _, instructions := range []*string{&a.ClaudeMD, &fullClaudeMD, &nonClaudeMD, &fullNonClaudeMD} {
-				if *instructions != "" {
-					*instructions += section
-				}
-			}
-		}
+		shared := assistantskills.AppendWorkspaceSections(dir, a.WorkspaceInstructions, a.PluginSkills,
+			a.PinnedSkills, n.preparations.Selection(dir), &a.ClaudeMD, &fullClaudeMD, &nonClaudeMD, &fullNonClaudeMD)
+		n.preparations.SetWorkspace(dir, a.WorkspaceBaseline, shared)
 		if a.Space != nil {
 			spaceMD, err := nodeassistant.PrepareSpaceDir(dir, *a.Space)
 			if err != nil {
