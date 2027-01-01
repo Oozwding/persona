@@ -69,6 +69,9 @@ func (s *IMAP) ListMessages(ctx context.Context, opts ListOptions) (*ListResult,
 	if mailbox == "" {
 		mailbox = "INBOX"
 	}
+	if mailbox != "INBOX" && opts.Query == "" && limit > ArchiveNonInboxPageSize {
+		limit = ArchiveNonInboxPageSize
+	}
 
 	if opts.AccountID != "" {
 		a, err := s.host.Account(opts.AccountID.String())
