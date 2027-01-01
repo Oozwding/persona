@@ -33,6 +33,10 @@ import (
 // --builtin` binds it when it has to and installs the service (`personad hub setup` runs it with --join), `uninstall
 // --builtin` takes the service away and leaves the rest.
 
+// systemdAppendLogVersion is the first systemd release supporting StandardOutput=append:/StandardError=append:.
+// Older releases fall back to file:.
+const systemdAppendLogVersion = 240
+
 // builtinUnit is the built-in manager's systemd user unit: bin's `assistant` on the data directory home, keeping
 // update.SplitEnv 0 when splitOff. Exit status 2 is a configuration mistake (not bound, another one running):
 // restarting cannot fix it.
@@ -45,6 +49,11 @@ func builtinUnitForSystemd(bin, home string, splitOff bool, systemdVersion int) 
 	if splitOff {
 		keep = "Environment=" + update.SplitEnv + "=0\n"
 	}
+	logMode := "append:"
+	if systemdVersion > 0 && systemdVersion < systemdAppendLogVersion {
+		logMode = "file:"
+	}
+	logTarget := logMode + strings.ReplaceAll(filepath.Join(managerconf.DefaultDir(home), "manager.log"), "%", "%%")
 	protect := strings.Join(memguard.ControlPlaneUnitLines(memguard.ManagerMemoryLow, systemdVersion), "\n") + "\n"
 	return `# Written by personad manager install --builtin (personad hub setup runs it); personad manager uninstall
 # --builtin removes it (docs/assistant/managers.md "The built-in manager as its own service").
@@ -61,6 +70,8 @@ Environment=PATH=%h/.local/bin:%h/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:
 RestartSec=5
 RestartPreventExitStatus=2
 TimeoutStopSec=20
+StandardOutput=` + logTarget + `
+StandardError=` + logTarget + `
 ` + protect + `
 [Install]
 WantedBy=default.target
@@ -444,6 +455,9 @@ func (e *env) builtinService(ctx context.Context, home, bin string, bounce bool)
 		want := e.compatUnitText(id, builtinUnitForSystemd(bin, home, e.splitOff(), sdVer))
 		before, _ := os.ReadFile(path)
 		changed := string(before) != want
+		if err := os.MkdirAll(managerconf.DefaultDir(home), 0o700); err != nil { // its log's directory
+			return err
+		}
 		if changed {
 			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 				return err
@@ -478,7 +492,7 @@ func (e *env) builtinService(ctx context.Context, home, bin string, bounce bool)
 			}
 		}
 		update.WriteBinaryStamp(managerconf.BuiltinServiceStamp(home), binSum)
-		fmt.Fprintf(e.stdout, "Service: systemd user unit %s, %s%s.\n  Log: journalctl --user -u %s -f\n", unit, what, moved, unit)
+		fmt.Fprintf(e.stdout, "Service: systemd user unit %s, %s%s.\n  Log: %s\n", unit, what, moved, filepath.Join(managerconf.DefaultDir(home), "manager.log"))
 		if e.user != "" && !fileExists("/var/lib/systemd/linger/"+e.user) {
 			fmt.Fprintf(e.stdout, "  Linger is off: it stops when you log out. sudo loginctl enable-linger %s keeps it running\n", e.user)
 		}
