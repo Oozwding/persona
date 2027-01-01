@@ -325,11 +325,15 @@ func findACPContextConfigOption(opts []acpConfigOption) (acpConfigOption, bool) 
 	return acpConfigOption{}, false
 }
 
+func isACPThoughtConfigOption(opt acpConfigOption) bool {
+	cat := strings.ToLower(strings.TrimSpace(opt.Category))
+	id := strings.ToLower(strings.TrimSpace(opt.ID))
+	return cat == "thought_level" || id == "reasoning_effort" || id == "reasoning" || id == "thinking" || id == "effort" || id == "thought_level"
+}
+
 func findACPThoughtConfigOption(opts []acpConfigOption) (acpConfigOption, bool) {
 	for _, opt := range opts {
-		cat := strings.ToLower(strings.TrimSpace(opt.Category))
-		id := strings.ToLower(strings.TrimSpace(opt.ID))
-		if cat == "thought_level" || id == "reasoning_effort" || id == "reasoning" || id == "effort" {
+		if isACPThoughtConfigOption(opt) {
 			return opt, true
 		}
 	}

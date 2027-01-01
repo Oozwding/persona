@@ -361,13 +361,16 @@ func (f *modelFields) chooseStopped(c recordwire.StoppedChoice) {
 // delivered records the active model/effort of a delivered runtime turn (for
 // example a Cursor turn switched to a "[1m]" variant via assistant.model_picks).
 func (f *modelFields) delivered(model, effort string) {
-	if m := strings.TrimSpace(model); m != "" {
+	m := strings.TrimSpace(model)
+	e := strings.TrimSpace(effort)
+	if m != "" {
 		if f.model != m && !SameLaunchModel(m, f.model) {
 			f.modelFingerprint = ""
+			f.modelEffort = ""
 		}
 		f.model = m
 	}
-	if e := strings.TrimSpace(effort); e != "" {
+	if e != "" {
 		f.modelEffort = e
 	}
 }

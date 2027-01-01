@@ -379,4 +379,18 @@ func TestCursorDeliveredUpdatesModelAndEffort(t *testing.T) {
 	if v.Model() != "gemini-4-neon[1m]" || v.ModelEffort() != "high" {
 		t.Fatalf("after empty-model turn: model=%q effort=%q, want preserved (gemini-4-neon[1m], high)", v.Model(), v.ModelEffort())
 	}
+
+	// Context-only change (same launch model) with empty effort preserves effort.
+	s.CursorDelivered("cursor-cli-1", "cursor", "/w", "gemini-4-neon", "", proto.ModeBypass, false, true, nil)
+	v, _ = s.Get("cursor-cli-1")
+	if v.Model() != "gemini-4-neon" || v.ModelEffort() != "high" {
+		t.Fatalf("after context-only turn: model=%q effort=%q, want preserved (gemini-4-neon, high)", v.Model(), v.ModelEffort())
+	}
+
+	// Switching to a different base/variant launch model with empty effort clears stale effort.
+	s.CursorDelivered("cursor-cli-1", "cursor", "/w", "gemini-4-neon-low", "", proto.ModeBypass, false, true, nil)
+	v, _ = s.Get("cursor-cli-1")
+	if v.Model() != "gemini-4-neon-low" || v.ModelEffort() != "" {
+		t.Fatalf("after model-only switch: model=%q effort=%q, want (gemini-4-neon-low, \"\")", v.Model(), v.ModelEffort())
+	}
 }

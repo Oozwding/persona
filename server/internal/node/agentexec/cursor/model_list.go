@@ -322,16 +322,16 @@ func CachedTerminalCLIModel(kind, model string) string {
 
 // ResolveTerminalRestoreModel returns the CLI --model override for herdr resume_argv.
 // For Cursor launches with an explicit "[1m]" model and no recorded cliModel, it confirms
-// the parameterized CLI form from cached metadata and returns ok=false when unconfirmable
-// rather than silently stripping "[1m]".
-func ResolveTerminalRestoreModel(program, model, cliModel string) (string, bool) {
+// the parameterized CLI form from cached metadata (optionally refreshing via refresh on
+// cold backfill) and returns ok=false when unconfirmable rather than silently stripping "[1m]".
+func ResolveTerminalRestoreModel(program, model, cliModel string, refresh func() error) (string, bool) {
 	if cliModel != "" {
 		return cliModel, true
 	}
 	if program != agentexec.CursorProgram || !strings.HasSuffix(strings.ToLower(strings.TrimSpace(model)), proto.OneMillionSuffix) {
 		return "", true
 	}
-	cli, err := TerminalCLIModel(model)
+	cli, err := PrepareTerminalCLIModel(model, refresh)
 	if err != nil {
 		return "", false
 	}
@@ -381,6 +381,8 @@ func formatCursorTerminalCLIModel(model string, contexts map[string]cursorACPMod
 			return "", fmt.Errorf("cannot start Cursor terminal CLI with 1M context model %q: effort %q is not supported by %q (supported: %s); choose a supported effort or use Cursor ACP runtime", raw, effort, base, strings.Join(mc.ThoughtValues, ", "))
 		}
 		params = append(params, mc.ThoughtConfigID+"="+thoughtVal)
+	} else if effort != "" {
+		return "", fmt.Errorf("cannot start Cursor terminal CLI with 1M context model %q: model %q has no ACP reasoning/effort parameter to preserve effort %q; choose a model without that effort suffix or use Cursor ACP runtime", raw, base, effort)
 	}
 	if mc.HasFastOption {
 		if fast {
@@ -388,6 +390,8 @@ func formatCursorTerminalCLIModel(model string, contexts map[string]cursorACPMod
 		} else {
 			params = append(params, "fast=false")
 		}
+	} else if fast {
+		return "", fmt.Errorf("cannot start Cursor terminal CLI with 1M context model %q: model %q has no ACP fast parameter to preserve fast mode; choose a non-fast model or use Cursor ACP runtime", raw, base)
 	}
 	return base + "[" + strings.Join(params, ",") + "]", nil
 }

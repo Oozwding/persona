@@ -85,11 +85,9 @@ func (n *Node) workAgentPlanStartAllowed(ctx context.Context, kind, launcher str
 func workAgentCommand(launcher, program, model, effort, mode string) string {
 	return workAgentCommandWithSettings(launcher, program, model, effort, mode, "")
 }
-
 func workAgentCommandWithSettings(launcher, program, model, effort, mode, settingsJSON string) string {
 	return agentexec.WorkAgentCommand(launcher, program, model, effort, mode, settingsJSON, localShellQuote)
 }
-
 func agyEffortModel(model, effort string) string {
 	resolved, _ := proto.ResolveEffortVariantModel(model, effort)
 	return resolved
@@ -111,23 +109,11 @@ func (n *Node) agyPaneStartModel(ctx context.Context, launcher, model, effort st
 // cursorPaneStartModel resolves a folded Cursor model row and optional effort into the concrete `--model` ID
 // `cursor-agent` accepts, while passing direct concrete IDs through unchanged.
 func (n *Node) cursorPaneStartModel(ctx context.Context, launcher, model, effort string) (string, error) {
-	if model == "" {
-		return "", nil
-	}
 	name := cmp.Or(launcher, cursorAgent)
 	key := n.home + "\x00" + name + "\x00" + cursorAgent + "\x00" + n.launcherConfig().CatalogFingerprint(name)
-	cached, _, ok := launchers.CachedModels(key)
-	if !ok {
-		c, err := n.launcherModels(ctx, name, cursorAgent, false)
-		if err != nil {
-			if effort == "" {
-				return model, nil
-			}
-			return "", fmt.Errorf("verify Cursor model %q at effort %q: %w", model, effort, err)
-		}
-		return launchers.CursorModel(c, model, effort)
-	}
-	return launchers.CursorModel(cached, model, effort)
+	return launchers.ResolveCursorPaneStartModel(key, model, effort, func() (proto.LauncherModels, error) {
+		return n.launcherModels(ctx, name, cursorAgent, false)
+	})
 }
 
 // agyStartMode is the permission mode an agy start runs in: the one it names, else Allow all, as Persona starts Claude
@@ -812,6 +798,13 @@ type cursorWorkAgentStartOwner struct {
 	n *Node
 }
 
+func (n *Node) refreshCursorCatalog(ctx context.Context, launcher string) func() error {
+	return func() error {
+		_, err := n.launcherModels(ctx, cmp.Or(launcher, cursorAgent), cursorAgent, true)
+		return err
+	}
+}
+
 func (o cursorWorkAgentStartOwner) prepare(ctx context.Context, launcher, model, effort, mode string, orch *proto.OrchestratorConfig) (workAgentStartSettings, error) {
 	if !orch.Empty() {
 		return workAgentStartSettings{}, fmt.Errorf("orchestrator settings are only supported for Antigravity starts")
@@ -820,10 +813,7 @@ func (o cursorWorkAgentStartOwner) prepare(ctx context.Context, launcher, model,
 	if err != nil {
 		return workAgentStartSettings{}, err
 	}
-	cliModel, err := cursor.PrepareTerminalCLIModel(resolved, func() error {
-		_, refreshErr := o.n.launcherModels(ctx, cmp.Or(launcher, cursorAgent), cursorAgent, true)
-		return refreshErr
-	})
+	cliModel, err := cursor.PrepareTerminalCLIModel(resolved, o.n.refreshCursorCatalog(ctx, launcher))
 	if err != nil {
 		return workAgentStartSettings{}, sessionexec.Refusal("cursor_1m_terminal_unavailable", err.Error(), nil)
 	}
@@ -832,10 +822,10 @@ func (o cursorWorkAgentStartOwner) prepare(ctx context.Context, launcher, model,
 	return workAgentStartSettings{model: resolved, cliModel: cliModel, mode: mode}, nil
 }
 func (o cursorWorkAgentStartOwner) beforeType(pane, cwd string) {
-	o.n.cursor.NoteLaunch(pane, cwd, time.Now()) // before the command: only what this Cursor reports counts
+	o.n.cursor.NoteLaunch(pane, cwd, time.Now())
 }
 func (o cursorWorkAgentStartOwner) beforeFirstMessage(ctx context.Context, pane string) {
-	o.n.waitCursorReady(ctx, pane) // its input box first (workagent_first.go)
+	o.n.waitCursorReady(ctx, pane)
 }
 
 // agyWorkAgentStartOwner owns Antigravity's model/effort/mode and orchestrator settings, its launcher quoting and
