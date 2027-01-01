@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"cmp"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -256,6 +258,9 @@ func rememberCursorACPContexts(contexts map[string]cursorACPModelContext) {
 	}
 	cursorACPContextCacheMu.Lock()
 	defer cursorACPContextCacheMu.Unlock()
+	if cursorACPContextCache == nil {
+		cursorACPContextCache = map[string]cursorACPModelContext{}
+	}
 	for k, v := range contexts {
 		key := strings.ToLower(strings.TrimSpace(k))
 		if key == "" {
@@ -283,20 +288,67 @@ func snapshotCursorACPContexts() map[string]cursorACPModelContext {
 // catalog metadata describes the model's bracket parameters, this formats Cursor's native
 // parameterized syntax (e.g. "gemini-4-neon[context=1m,reasoning_effort=high]",
 // "gpt-6.2-sol[context=1m,reasoning=high,fast=true]", "aws-bedrock-ergo-1-0[context=1m]").
-// When metadata is unavailable, it safely strips "[1m]" so terminal launches do not exit with
-// "Cannot use this model".
-func TerminalCLIModel(model string) string {
+// When an explicit "[1m]" model is requested but ACP metadata is unavailable, does not support
+// 1M, or does not accept the requested effort, TerminalCLIModel returns an actionable error
+// rather than silently stripping "[1m]" and downgrading to the default context tier.
+func TerminalCLIModel(model string) (string, error) {
 	return formatCursorTerminalCLIModel(model, snapshotCursorACPContexts())
 }
 
-func formatCursorTerminalCLIModel(model string, contexts map[string]cursorACPModelContext) string {
+// PrepareTerminalCLIModel resolves model for a Cursor terminal pane launch. When an explicit
+// "[1m]" model cannot be confirmed from cached ACP metadata, it invokes refresh once (if non-nil)
+// and retries before returning an actionable error instead of silently downgrading to 300K.
+func PrepareTerminalCLIModel(model string, refresh func() error) (string, error) {
+	cli, err := TerminalCLIModel(model)
+	if err != nil && refresh != nil {
+		if refresh() == nil {
+			cli, err = TerminalCLIModel(model)
+		}
+	}
+	return cli, err
+}
+
+// CachedTerminalCLIModel returns the CLI-formatted override for a Cursor launch when cached
+// metadata translates model to a distinct bracketed form, or "" otherwise.
+func CachedTerminalCLIModel(kind, model string) string {
+	if kind != string(agentexec.FamilyCursor) {
+		return ""
+	}
+	if cli, err := TerminalCLIModel(model); err == nil && cli != model {
+		return cli
+	}
+	return ""
+}
+
+// ResolveTerminalRestoreModel returns the CLI --model override for herdr resume_argv.
+// For Cursor launches with an explicit "[1m]" model and no recorded cliModel, it confirms
+// the parameterized CLI form from cached metadata and returns ok=false when unconfirmable
+// rather than silently stripping "[1m]".
+func ResolveTerminalRestoreModel(program, model, cliModel string) (string, bool) {
+	if cliModel != "" {
+		return cliModel, true
+	}
+	if program != agentexec.CursorProgram || !strings.HasSuffix(strings.ToLower(strings.TrimSpace(model)), proto.OneMillionSuffix) {
+		return "", true
+	}
+	cli, err := TerminalCLIModel(model)
+	if err != nil {
+		return "", false
+	}
+	return cli, true
+}
+
+func formatCursorTerminalCLIModel(model string, contexts map[string]cursorACPModelContext) (string, error) {
 	raw := strings.TrimSpace(model)
 	if raw == "" || !strings.HasSuffix(strings.ToLower(raw), proto.OneMillionSuffix) {
-		return raw
+		return raw, nil
 	}
 	trimmed := strings.TrimSpace(proto.TrimModelWindow(raw))
-	if trimmed == "" || len(contexts) == 0 {
-		return trimmed
+	if trimmed == "" {
+		return "", fmt.Errorf("invalid Cursor 1M model %q: choose a valid model from the Cursor catalog", raw)
+	}
+	if len(contexts) == 0 {
+		return "", fmt.Errorf("cannot start Cursor terminal CLI with 1M context model %q: ACP model catalog metadata is unavailable to confirm its 1M CLI parameters; refresh the Cursor model catalog, use Cursor ACP runtime, or select the standard context model without [1m]", raw)
 	}
 
 	var base, effort string
@@ -315,16 +367,18 @@ func formatCursorTerminalCLIModel(model string, contexts map[string]cursorACPMod
 			base, effort, fast = candBase, eff, isFast
 		}
 	}
-	if !ok || !mc.Has1M {
-		return trimmed
+	if !ok {
+		return "", fmt.Errorf("cannot start Cursor terminal CLI with 1M context model %q: no ACP catalog metadata found for %q; refresh the Cursor model catalog, use Cursor ACP runtime, or select the standard context model without [1m]", raw, trimmed)
+	}
+	if !mc.Has1M {
+		return "", fmt.Errorf("cannot start Cursor terminal CLI with 1M context model %q: model %q does not support the 1M context tier in the current Cursor catalog; select a 1M-capable model or the standard context tier without [1m]", raw, base)
 	}
 
 	params := []string{"context=1m"}
 	if mc.ThoughtConfigID != "" {
 		thoughtVal := resolveCursorTerminalThoughtValue(effort, mc.ThoughtDefault, mc.ThoughtValues)
 		if thoughtVal == "" {
-			// Avoid emitting an incomplete bracket spec that cursor-agent would reject.
-			return trimmed
+			return "", fmt.Errorf("cannot start Cursor terminal CLI with 1M context model %q: effort %q is not supported by %q (supported: %s); choose a supported effort or use Cursor ACP runtime", raw, effort, base, strings.Join(mc.ThoughtValues, ", "))
 		}
 		params = append(params, mc.ThoughtConfigID+"="+thoughtVal)
 	}
@@ -335,7 +389,7 @@ func formatCursorTerminalCLIModel(model string, contexts map[string]cursorACPMod
 			params = append(params, "fast=false")
 		}
 	}
-	return base + "[" + strings.Join(params, ",") + "]"
+	return base + "[" + strings.Join(params, ",") + "]", nil
 }
 
 func resolveCursorTerminalThoughtValue(effort, def string, allowed []string) string {

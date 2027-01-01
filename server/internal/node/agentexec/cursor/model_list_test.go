@@ -2,9 +2,13 @@ package cursor
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -339,9 +343,16 @@ func TestFormatCursorTerminalCLIModel(t *testing.T) {
 			DefaultWindow: 300_000,
 			Has1M:         true,
 		},
+		"standard-only": {
+			DefaultWindow:   300_000,
+			Has1M:           false,
+			ThoughtConfigID: "reasoning_effort",
+			ThoughtDefault:  "high",
+			ThoughtValues:   []string{"low", "medium", "high"},
+		},
 	}
 
-	cases := []struct {
+	okCases := []struct {
 		in   string
 		ctx  map[string]cursorACPModelContext
 		want string
@@ -354,23 +365,88 @@ func TestFormatCursorTerminalCLIModel(t *testing.T) {
 		{"gpt-5.5-extra-high-fast[1m]", contexts, "gpt-5.5[context=1m,reasoning=extra-high,fast=true]"},
 		{"muse-spark-1.3-high[1m]", contexts, "muse-spark-1.3[context=1m,effort=high]"},
 		{"aws-bedrock-ergo-1-0[1m]", contexts, "aws-bedrock-ergo-1-0[context=1m]"},
-		// Without cached ACP metadata, safely strip [1m] so cursor-agent does not crash.
-		{"gemini-4-neon-high[1m]", nil, "gemini-4-neon-high"},
-		// Non-1m models pass through untouched.
+		// Non-1m and already-parameterized models pass through untouched.
 		{"gemini-4-neon-high", contexts, "gemini-4-neon-high"},
+		{"gemini-4-neon[context=1m,reasoning_effort=high]", contexts, "gemini-4-neon[context=1m,reasoning_effort=high]"},
 		{"", contexts, ""},
 	}
-	for _, tc := range cases {
-		if got := formatCursorTerminalCLIModel(tc.in, tc.ctx); got != tc.want {
+	for _, tc := range okCases {
+		got, err := formatCursorTerminalCLIModel(tc.in, tc.ctx)
+		if err != nil {
+			t.Errorf("formatCursorTerminalCLIModel(%q) unexpected error: %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
 			t.Errorf("formatCursorTerminalCLIModel(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
+
+	// Counterexamples: explicit [1m] MUST return an actionable error instead of
+	// silently stripping "[1m]" and downgrading to the default context tier.
+	errCases := []struct {
+		name        string
+		in          string
+		ctx         map[string]cursorACPModelContext
+		wantContain string
+	}{
+		{"missing metadata cache", "gemini-4-neon-high[1m]", nil, "catalog metadata is unavailable"},
+		{"unknown base model", "unknown-model-high[1m]", contexts, "no ACP catalog metadata found"},
+		{"model does not support 1m", "standard-only-high[1m]", contexts, "does not support the 1M context tier"},
+		{"unsupported effort level", "gemini-4-neon-max[1m]", contexts, "is not supported"},
+	}
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := formatCursorTerminalCLIModel(tc.in, tc.ctx)
+			if err == nil {
+				t.Fatalf("formatCursorTerminalCLIModel(%q) = %q, nil; want error (must not silently downgrade)", tc.in, got)
+			}
+			if got != "" {
+				t.Fatalf("formatCursorTerminalCLIModel(%q) returned model %q alongside error %v", tc.in, got, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantContain) {
+				t.Fatalf("error %q does not contain %q", err.Error(), tc.wantContain)
+			}
+		})
+	}
+}
+
+func snapshotCursorTrustFiles(cursorRoot string) map[string]string {
+	out := map[string]string{}
+	matches, _ := filepath.Glob(filepath.Join(cursorRoot, "projects", "*", ".workspace-trusted"))
+	for _, p := range matches {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		sum := sha256.Sum256(raw)
+		out[p] = hex.EncodeToString(sum[:])
+	}
+	return out
+}
+
+func snapshotCursorChatFiles(cursorRoot string) map[string]bool {
+	out := map[string]bool{}
+	chatsRoot := filepath.Join(cursorRoot, "chats")
+	_ = filepath.WalkDir(chatsRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if rel, err := filepath.Rel(chatsRoot, path); err == nil {
+			out[rel] = true
+		}
+		return nil
+	})
+	return out
 }
 
 func TestCursorACPRealLiveCatalogProbeAndTerminalCLI(t *testing.T) {
 	if os.Getenv("PERSONA_REAL_CURSOR_ACP") != "1" {
 		t.Skip("set PERSONA_REAL_CURSOR_ACP=1 to run live cursor-agent catalog probe verification")
 	}
+	realCursorRoot := cursorUsageRoot(userHome())
+	beforeTrust := snapshotCursorTrustFiles(realCursorRoot)
+	beforeChats := snapshotCursorChatFiles(realCursorRoot)
+
 	untrustedDir := t.TempDir()
 	models := []proto.AgentModel{
 		{ID: "gemini-4-neon", Name: "Gemini Neon", Efforts: []string{"low", "medium", "high", "xhigh"}},
@@ -380,7 +456,114 @@ func TestCursorACPRealLiveCatalogProbeAndTerminalCLI(t *testing.T) {
 	if !ok || !got.Has1M || got.DefaultWindow != 300_000 || got.ThoughtConfigID != "reasoning_effort" {
 		t.Fatalf("live probe on %s = (%+v, %v), want 300k/Has1M/reasoning_effort", untrustedDir, got, ok)
 	}
-	if cli := TerminalCLIModel("gemini-4-neon-high[1m]"); cli != "gemini-4-neon[context=1m,reasoning_effort=high]" {
-		t.Fatalf("TerminalCLIModel(gemini-4-neon-high[1m]) = %q, want gemini-4-neon[context=1m,reasoning_effort=high]", cli)
+	cli, err := TerminalCLIModel("gemini-4-neon-high[1m]")
+	if err != nil || cli != "gemini-4-neon[context=1m,reasoning_effort=high]" {
+		t.Fatalf("TerminalCLIModel(gemini-4-neon-high[1m]) = (%q, %v), want (gemini-4-neon[context=1m,reasoning_effort=high], nil)", cli, err)
+	}
+
+	// Verify read-only catalog probe neither mutated .workspace-trusted nor created user chat entries.
+	afterTrust := snapshotCursorTrustFiles(realCursorRoot)
+	if len(afterTrust) != len(beforeTrust) {
+		t.Fatalf("catalog probe changed .workspace-trusted file count: before=%d after=%d", len(beforeTrust), len(afterTrust))
+	}
+	for k, v := range beforeTrust {
+		if afterTrust[k] != v {
+			t.Fatalf("catalog probe modified .workspace-trusted file %s", k)
+		}
+	}
+	afterChats := snapshotCursorChatFiles(realCursorRoot)
+	for rel := range afterChats {
+		if !beforeChats[rel] {
+			t.Fatalf("catalog probe unexpectedly created user chat file %s", rel)
+		}
+	}
+}
+
+func TestPrepareAndResolveTerminalCLIModel(t *testing.T) {
+	reset := func() {
+		cursorACPContextCacheMu.Lock()
+		cursorACPContextCache = map[string]cursorACPModelContext{}
+		cursorACPContextCacheMu.Unlock()
+	}
+	t.Cleanup(reset)
+
+	// Non-1M models do not require refresh and pass through unchanged.
+	reset()
+	refreshes := 0
+	got, err := PrepareTerminalCLIModel("gemini-4-neon-high", func() error {
+		refreshes++
+		return nil
+	})
+	if err != nil || got != "gemini-4-neon-high" || refreshes != 0 {
+		t.Fatalf("non-1M PrepareTerminalCLIModel = (%q, %v, refreshes=%d), want (gemini-4-neon-high, nil, 0)", got, err, refreshes)
+	}
+
+	// Explicit [1m] with empty cache and refresh failing to populate metadata must fail loudly (no downgrade).
+	reset()
+	if _, err := PrepareTerminalCLIModel("gemini-4-neon-high[1m]", func() error {
+		refreshes++
+		return nil
+	}); err == nil {
+		t.Fatal("expected error for explicit [1m] when refresh does not populate ACP metadata")
+	}
+	if refreshes != 1 {
+		t.Fatalf("refreshes = %d, want 1", refreshes)
+	}
+
+	// Explicit [1m] refreshes once and succeeds when ACP metadata confirms 1M + effort.
+	reset()
+	refreshes = 0
+	got, err = PrepareTerminalCLIModel("gemini-4-neon-high[1m]", func() error {
+		refreshes++
+		rememberCursorACPContexts(map[string]cursorACPModelContext{
+			"gemini-4-neon": {
+				DefaultWindow:   300_000,
+				Has1M:           true,
+				ThoughtConfigID: "reasoning_effort",
+				ThoughtValues:   []string{"low", "medium", "high", "xhigh"},
+			},
+		})
+		return nil
+	})
+	if err != nil || got != "gemini-4-neon[context=1m,reasoning_effort=high]" || refreshes != 1 {
+		t.Fatalf("PrepareTerminalCLIModel after refresh = (%q, %v, refreshes=%d), want (gemini-4-neon[context=1m,reasoning_effort=high], nil, 1)", got, err, refreshes)
+	}
+
+	// CachedTerminalCLIModel returns resolved CLI model for cursor and empty for other kinds or unconfirmed [1m].
+	if cached := CachedTerminalCLIModel("cursor", "gemini-4-neon-high[1m]"); cached != "gemini-4-neon[context=1m,reasoning_effort=high]" {
+		t.Fatalf("CachedTerminalCLIModel(cursor) = %q, want gemini-4-neon[context=1m,reasoning_effort=high]", cached)
+	}
+	if cached := CachedTerminalCLIModel("claude", "gemini-4-neon-high[1m]"); cached != "" {
+		t.Fatalf("CachedTerminalCLIModel(claude) = %q, want empty", cached)
+	}
+
+	// ResolveTerminalRestoreModel uses persisted cliModel across restarts even when cache is cold.
+	reset()
+	if cli, ok := ResolveTerminalRestoreModel("cursor-agent", "gemini-4-neon-high[1m]", "gemini-4-neon[context=1m,reasoning_effort=high]"); !ok || cli != "gemini-4-neon[context=1m,reasoning_effort=high]" {
+		t.Fatalf("ResolveTerminalRestoreModel with persisted cliModel = (%q, %v), want (gemini-4-neon[context=1m,reasoning_effort=high], true)", cli, ok)
+	}
+	// Explicit [1m] with no persisted cliModel and cold cache must refuse restore rather than downgrade.
+	if cli, ok := ResolveTerminalRestoreModel("cursor-agent", "gemini-4-neon-high[1m]", ""); ok || cli != "" {
+		t.Fatalf("ResolveTerminalRestoreModel unconfirmed [1m] = (%q, %v), want (\"\", false)", cli, ok)
+	}
+	// Non-cursor program signals "no cursor override" ("", true) so caller uses spec.Model.
+	if cli, ok := ResolveTerminalRestoreModel("claude", "claude-opus-4-6[1m]", ""); !ok || cli != "" {
+		t.Fatalf("ResolveTerminalRestoreModel(claude) = (%q, %v), want (\"\", true)", cli, ok)
+	}
+	// Non-1M cursor model requires no CLI override even with cold cache.
+	if cli, ok := ResolveTerminalRestoreModel("cursor-agent", "gemini-4-neon-high", ""); !ok || cli != "" {
+		t.Fatalf("ResolveTerminalRestoreModel(cursor non-1M) = (%q, %v), want (\"\", true)", cli, ok)
+	}
+	// Explicit [1m] with no persisted cliModel resolves from warm cache when metadata confirms 1M.
+	rememberCursorACPContexts(map[string]cursorACPModelContext{
+		"gemini-4-neon": {
+			DefaultWindow:   300_000,
+			Has1M:           true,
+			ThoughtConfigID: "reasoning_effort",
+			ThoughtValues:   []string{"low", "medium", "high", "xhigh"},
+		},
+	})
+	if cli, ok := ResolveTerminalRestoreModel("cursor-agent", "gemini-4-neon-high[1m]", ""); !ok || cli != "gemini-4-neon[context=1m,reasoning_effort=high]" {
+		t.Fatalf("ResolveTerminalRestoreModel(cursor warm-cache 1M) = (%q, %v), want (gemini-4-neon[context=1m,reasoning_effort=high], true)", cli, ok)
 	}
 }

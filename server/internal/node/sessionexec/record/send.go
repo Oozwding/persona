@@ -2,7 +2,6 @@ package record
 
 import (
 	"cmp"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -275,15 +274,7 @@ func (s *Store) StartCursor(id, launcher, cwd, model, effort, mode string, expli
 func (s *Store) CursorDelivered(id, launcher, cwd, model, effort, mode string, explicit, main bool, opening *OpeningRecord) {
 	s.update(id, func(v *row) bool {
 		v.launch.fill(launcher, cwd)
-		if m := strings.TrimSpace(model); m != "" {
-			if v.model.model != m && !SameLaunchModel(m, v.model.model) {
-				v.model.modelFingerprint = ""
-			}
-			v.model.model = m
-		}
-		if e := strings.TrimSpace(effort); e != "" {
-			v.model.modelEffort = e
-		}
+		v.model.delivered(model, effort)
 		v.send.runtimeAssistant, v.send.awaitingFirstMessage = true, false
 		v.send.told(opening)
 		v.send.isMain = v.send.isMain || main

@@ -53,16 +53,7 @@ func WorkAgentCommand(launcher, program, model, effort, mode, settingsJSON strin
 		cmd = program
 	}
 	if model != "" {
-		if program == CursorProgram {
-			// cursor-agent CLI rejects Persona's trailing "[1m]" marker on --model.
-			// Callers with ACP catalog metadata translate "[1m]" into Cursor's native
-			// parameterized syntax ("base[context=1m,...]") beforehand; stripping any
-			// remaining "[1m]" here prevents non-ACP terminal launches from failing.
-			model = proto.TrimModelWindow(model)
-		}
-		if model != "" {
-			cmd += " --model " + quote(model)
-		}
+		cmd += " --model " + quote(model)
 	}
 	if program == string(FamilyAgy) && effort != "" && !proto.IsOrchestratorModelID(model) {
 		cmd += " --effort " + quote(effort)

@@ -261,18 +261,26 @@ func isACPWorkspaceTrustError(err error) bool {
 
 // defaultCursorACPProbeTrustedDirs returns candidate already-trusted directories for read-only
 // ACP catalog probing when an ephemeral temp dir triggers Workspace Trust Required (e.g. macOS
-// /var/folders/...). It never writes or modifies Cursor's trust metadata.
+// /var/folders/...). It never writes or modifies Cursor's trust metadata and never reads user
+// chat transcripts or private sessions.
 func defaultCursorACPProbeTrustedDirs(_ string) []string {
 	var out []string
 	home := strings.TrimSpace(userHome())
 	if home != "" {
 		out = append(out, home)
 	}
+	if runtime.GOOS != "windows" {
+		out = append(out, "/tmp")
+	}
+	if tmp := strings.TrimSpace(os.TempDir()); tmp != "" {
+		out = append(out, tmp)
+	}
 	if root := cursorUsageRoot(home); root != "" {
 		matches, _ := filepath.Glob(filepath.Join(root, "projects", "*", ".workspace-trusted"))
 		const maxTrustedScan = 8
+		added := 0
 		for _, path := range matches {
-			if len(out) >= maxTrustedScan+1 {
+			if added >= maxTrustedScan {
 				break
 			}
 			raw, err := os.ReadFile(path)
@@ -285,15 +293,10 @@ func defaultCursorACPProbeTrustedDirs(_ string) []string {
 			if json.Unmarshal(raw, &doc) == nil {
 				if p := strings.TrimSpace(doc.WorkspacePath); p != "" {
 					out = append(out, p)
+					added++
 				}
 			}
 		}
-	}
-	if runtime.GOOS != "windows" {
-		out = append(out, "/tmp")
-	}
-	if tmp := strings.TrimSpace(os.TempDir()); tmp != "" {
-		out = append(out, tmp)
 	}
 	return out
 }

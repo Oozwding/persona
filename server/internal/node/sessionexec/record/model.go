@@ -3,6 +3,7 @@ package record
 import (
 	"cmp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
@@ -354,5 +355,19 @@ func (f *modelFields) chooseStopped(c recordwire.StoppedChoice) {
 	}
 	if c.RequestedModel != "" {
 		f.model, f.modelFingerprint = c.StoredModel, ""
+	}
+}
+
+// delivered records the active model/effort of a delivered runtime turn (for
+// example a Cursor turn switched to a "[1m]" variant via assistant.model_picks).
+func (f *modelFields) delivered(model, effort string) {
+	if m := strings.TrimSpace(model); m != "" {
+		if f.model != m && !SameLaunchModel(m, f.model) {
+			f.modelFingerprint = ""
+		}
+		f.model = m
+	}
+	if e := strings.TrimSpace(effort); e != "" {
+		f.modelEffort = e
 	}
 }
