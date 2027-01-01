@@ -219,11 +219,15 @@ func openCursorACPProbeSession(probeCtx context.Context, proc *cursorACPProc, pr
 		if clean == "" || seen[clean] {
 			return false
 		}
-		seen[clean] = true
-		if realPath, evalErr := filepath.EvalSymlinks(clean); evalErr == nil && realPath != "" {
-			if seen[realPath] {
+		realPath := ""
+		if resolved, evalErr := filepath.EvalSymlinks(clean); evalErr == nil && resolved != "" {
+			if seen[resolved] {
 				return false
 			}
+			realPath = resolved
+		}
+		seen[clean] = true
+		if realPath != "" {
 			seen[realPath] = true
 		}
 		return true

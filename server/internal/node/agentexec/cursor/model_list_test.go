@@ -264,6 +264,13 @@ func TestProbeCursorACPContextsWorkspaceTrustFallback(t *testing.T) {
 	t.Setenv("PERSONA_CURSOR_HOME", cursorHome)
 	untrustedDir := t.TempDir()
 	trustedDir := t.TempDir()
+	if canonicalTrusted, err := filepath.EvalSymlinks(trustedDir); err == nil && canonicalTrusted != "" {
+		trustedDir = canonicalTrusted
+	}
+	untrustedAlias := filepath.Join(home, "untrusted-alias")
+	if err := os.Symlink(untrustedDir, untrustedAlias); err != nil {
+		t.Fatalf("symlink untrusted alias: %v", err)
+	}
 
 	srv := newFakeACPServer(t, cursorHome, "parameterized", "72345678-1234-4321-8123-1234567890ab")
 	srv.untrustedCwd = untrustedDir
@@ -274,7 +281,7 @@ func TestProbeCursorACPContextsWorkspaceTrustFallback(t *testing.T) {
 		return srv.open(ctx, cwd, "", nil)
 	}
 	probeCursorACPTrustedDirs = func(string) []string {
-		return []string{untrustedDir, filepath.Join(home, "nonexistent"), trustedDir}
+		return []string{untrustedDir, untrustedAlias, filepath.Join(home, "nonexistent"), trustedDir}
 	}
 	t.Cleanup(func() {
 		openCursorACPProbeTransport = prevProbe
