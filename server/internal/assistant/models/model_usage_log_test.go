@@ -16,7 +16,7 @@ import (
 
 // model_usage log lines must start with "model_usage level=<LEVEL> ..." so that when formatted by a standard
 // logger ("assistant: 2006/01/02 15:04:05 ..."), no extra token sits between the timestamp and " model_usage ".
-// External usage scanners (such as kaboo-cli) take the last two whitespace-separated fields before " model_usage "
+// External usage scanners take the last two whitespace-separated fields before " model_usage "
 // and parse them with "2006/01/02 15:04:05".
 func TestModelUsageLogFormatTimestampAdjacent(t *testing.T) {
 	s, f, _ := modelService(t)

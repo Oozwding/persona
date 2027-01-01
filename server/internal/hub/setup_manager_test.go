@@ -358,6 +358,84 @@ func TestSetupBuiltinManagerProblems(t *testing.T) {
 			t.Fatalf("manager step %+v\n%s", s, out)
 		}
 	})
+	t.Run("not online, systemd 241 shape confirms expected manager.log", func(t *testing.T) {
+		e, out, cmds := newEnv(t, false)
+		logPath := filepath.Join(e.root, "managers", "assistant", "manager.log")
+		showKey := "systemctl --user show -p LoadState -p NeedDaemonReload -p StandardOutput -p StandardError -- persona-manager-assistant.service"
+		catKey := "systemctl --user cat --no-pager -- persona-manager-assistant.service"
+		// Realistic systemd 241 show output: no *File / *FileToAppend properties.
+		cmds.replies[showKey] = fakeReply{
+			out: "LoadState=loaded\nNeedDaemonReload=no\nStandardOutput=append\nStandardError=append\n",
+		}
+		cmds.replies[catKey] = fakeReply{
+			out: "# /home/tester/.config/systemd/user/persona-manager-assistant.service\n[Service]\nStandardOutput=append:" + logPath + "\nStandardError=append:" + logPath + "\n",
+		}
+		if err := e.setup(context.Background()); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		s := setupSteps(t, out.String())["manager"]
+		if s.OK || !strings.Contains(s.Next, logPath) || strings.Contains(s.Next, "journalctl") {
+			t.Fatalf("manager step should point to expected log file %q: %+v\n%s", logPath, s, out)
+		}
+	})
+	t.Run("not online, rewritten target, drop-in override, overwrite mode, journald, or errors fall back to journalctl", func(t *testing.T) {
+		showKey := "systemctl --user show -p LoadState -p NeedDaemonReload -p StandardOutput -p StandardError -- persona-manager-assistant.service"
+		catKey := "systemctl --user cat --no-pager -- persona-manager-assistant.service"
+		for _, tc := range []struct {
+			name string
+			show fakeReply
+			cat  func(expected, outside string) fakeReply
+		}{
+			{
+				name: "append mode with rewritten outside path rejected",
+				show: fakeReply{out: "LoadState=loaded\nNeedDaemonReload=no\nStandardOutput=append\nStandardError=append\n"},
+				cat: func(_, outside string) fakeReply {
+					return fakeReply{out: "# /home/tester/.config/systemd/user/persona-manager-assistant.service\n[Service]\nStandardOutput=append:" + outside + "\nStandardError=append:" + outside + "\n"}
+				},
+			},
+			{
+				name: "drop-in overrides StandardError to outside path",
+				show: fakeReply{out: "LoadState=loaded\nNeedDaemonReload=no\nStandardOutput=append\nStandardError=append\n"},
+				cat: func(expected, outside string) fakeReply {
+					return fakeReply{out: "# /home/tester/.config/systemd/user/persona-manager-assistant.service\n[Service]\nStandardOutput=append:" + expected + "\nStandardError=append:" + expected + "\n\n# /home/tester/.config/systemd/user/persona-manager-assistant.service.d/10-override.conf\n[Service]\nStandardError=append:" + outside + "\n"}
+				},
+			},
+			{
+				name: "overwrite file mode rejected",
+				show: fakeReply{out: "LoadState=loaded\nNeedDaemonReload=no\nStandardOutput=file\nStandardError=file\n"},
+			},
+			{
+				name: "pre-240 or journald unit",
+				show: fakeReply{out: "LoadState=loaded\nNeedDaemonReload=no\nStandardOutput=journal\nStandardError=inherit\n"},
+			},
+			{
+				name: "systemctl show error",
+				show: fakeReply{err: true},
+			},
+			{
+				name: "systemctl cat error",
+				show: fakeReply{out: "LoadState=loaded\nNeedDaemonReload=no\nStandardOutput=append\nStandardError=append\n"},
+				cat:  func(string, string) fakeReply { return fakeReply{err: true} },
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e, out, cmds := newEnv(t, false)
+				expected := filepath.Join(e.root, "managers", "assistant", "manager.log")
+				outside := filepath.Join(t.TempDir(), "other.log")
+				cmds.replies[showKey] = tc.show
+				if tc.cat != nil {
+					cmds.replies[catKey] = tc.cat(expected, outside)
+				}
+				if err := e.setup(context.Background()); err != nil {
+					t.Fatalf("%v\n%s", err, out)
+				}
+				s := setupSteps(t, out.String())["manager"]
+				if s.OK || !strings.Contains(s.Next, "journalctl --user -u persona-manager-assistant") || strings.Contains(s.Next, outside) {
+					t.Fatalf("manager step should fall back to journalctl: %+v\n%s", s, out)
+				}
+			})
+		}
+	})
 	for _, online := range []bool{false, true} {
 		t.Run("--no-service on a service-mode hub, online "+strconv.FormatBool(online), func(t *testing.T) {
 			e, out, cmds := newEnv(t, online)
