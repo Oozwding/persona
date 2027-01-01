@@ -378,7 +378,7 @@ func TestFormatCursorTerminalCLIModel(t *testing.T) {
 		{"", contexts, ""},
 	}
 	for _, tc := range okCases {
-		got, err := formatCursorTerminalCLIModel(tc.in, tc.ctx)
+		got, err := formatCursorTerminalCLIModel(tc.in, "", tc.ctx)
 		if err != nil {
 			t.Errorf("formatCursorTerminalCLIModel(%q) unexpected error: %v", tc.in, err)
 			continue
@@ -388,27 +388,37 @@ func TestFormatCursorTerminalCLIModel(t *testing.T) {
 		}
 	}
 
+	// Explicit effort takes precedence over both model suffix and ACP default.
+	if got, err := formatCursorTerminalCLIModel("gpt-5.5-high[1m]", "low", contexts); err != nil || got != "gpt-5.5[context=1m,reasoning=low,fast=false]" {
+		t.Fatalf("explicit effort over suffix = (%q, %v), want (gpt-5.5[context=1m,reasoning=low,fast=false], nil)", got, err)
+	}
+	if got, err := formatCursorTerminalCLIModel("gemini-4-neon[1m]", "low", contexts); err != nil || got != "gemini-4-neon[context=1m,reasoning_effort=low]" {
+		t.Fatalf("explicit effort over default = (%q, %v), want (gemini-4-neon[context=1m,reasoning_effort=low], nil)", got, err)
+	}
+
 	// Counterexamples: explicit [1m] MUST return an actionable error instead of
 	// silently stripping "[1m]" and downgrading to the default context tier.
 	errCases := []struct {
 		name        string
 		in          string
+		effort      string
 		ctx         map[string]cursorACPModelContext
 		wantContain string
 	}{
-		{"missing metadata cache", "gemini-4-neon-high[1m]", nil, "catalog metadata is unavailable"},
-		{"unknown base model", "unknown-model-high[1m]", contexts, "no ACP catalog metadata found"},
-		{"model does not support 1m", "standard-only-high[1m]", contexts, "does not support the 1M context tier"},
-		{"unsupported effort level", "gemini-4-neon-max[1m]", contexts, "is not supported"},
+		{"missing metadata cache", "gemini-4-neon-high[1m]", "", nil, "catalog metadata is unavailable"},
+		{"unknown base model", "unknown-model-high[1m]", "", contexts, "no ACP catalog metadata found"},
+		{"model does not support 1m", "standard-only-high[1m]", "", contexts, "does not support the 1M context tier"},
+		{"unsupported effort level", "gemini-4-neon-max[1m]", "", contexts, "is not supported"},
+		{"unsupported explicit effort", "gemini-4-neon-high[1m]", "max", contexts, "is not supported"},
 	}
 	for _, tc := range errCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := formatCursorTerminalCLIModel(tc.in, tc.ctx)
+			got, err := formatCursorTerminalCLIModel(tc.in, tc.effort, tc.ctx)
 			if err == nil {
-				t.Fatalf("formatCursorTerminalCLIModel(%q) = %q, nil; want error (must not silently downgrade)", tc.in, got)
+				t.Fatalf("formatCursorTerminalCLIModel(%q, %q) = %q, nil; want error (must not silently downgrade)", tc.in, tc.effort, got)
 			}
 			if got != "" {
-				t.Fatalf("formatCursorTerminalCLIModel(%q) returned model %q alongside error %v", tc.in, got, err)
+				t.Fatalf("formatCursorTerminalCLIModel(%q, %q) returned model %q alongside error %v", tc.in, tc.effort, got, err)
 			}
 			if !strings.Contains(err.Error(), tc.wantContain) {
 				t.Fatalf("error %q does not contain %q", err.Error(), tc.wantContain)
@@ -463,7 +473,7 @@ func TestCursorACPRealLiveCatalogProbeAndTerminalCLI(t *testing.T) {
 	if !ok || !got.Has1M || got.DefaultWindow != 300_000 || got.ThoughtConfigID != "reasoning_effort" {
 		t.Fatalf("live probe on %s = (%+v, %v), want 300k/Has1M/reasoning_effort", untrustedDir, got, ok)
 	}
-	cli, err := TerminalCLIModel("gemini-4-neon-high[1m]")
+	cli, err := TerminalCLIModel("gemini-4-neon-high[1m]", "")
 	if err != nil || cli != "gemini-4-neon[context=1m,reasoning_effort=high]" {
 		t.Fatalf("TerminalCLIModel(gemini-4-neon-high[1m]) = (%q, %v), want (gemini-4-neon[context=1m,reasoning_effort=high], nil)", cli, err)
 	}
@@ -497,7 +507,7 @@ func TestPrepareAndResolveTerminalCLIModel(t *testing.T) {
 	// Non-1M models do not require refresh and pass through unchanged.
 	reset()
 	refreshes := 0
-	got, err := PrepareTerminalCLIModel("gemini-4-neon-high", func() error {
+	got, err := PrepareTerminalCLIModel("gemini-4-neon-high", "", func() error {
 		refreshes++
 		return nil
 	})
@@ -507,7 +517,7 @@ func TestPrepareAndResolveTerminalCLIModel(t *testing.T) {
 
 	// Explicit [1m] with empty cache and refresh failing to populate metadata must fail loudly (no downgrade).
 	reset()
-	if _, err := PrepareTerminalCLIModel("gemini-4-neon-high[1m]", func() error {
+	if _, err := PrepareTerminalCLIModel("gemini-4-neon-high[1m]", "", func() error {
 		refreshes++
 		return nil
 	}); err == nil {
@@ -517,10 +527,10 @@ func TestPrepareAndResolveTerminalCLIModel(t *testing.T) {
 		t.Fatalf("refreshes = %d, want 1", refreshes)
 	}
 
-	// Explicit [1m] refreshes once and succeeds when ACP metadata confirms 1M + effort.
+	// Explicit [1m] refreshes once and succeeds when ACP metadata confirms 1M + explicit effort overrides suffix.
 	reset()
 	refreshes = 0
-	got, err = PrepareTerminalCLIModel("gemini-4-neon-high[1m]", func() error {
+	got, err = PrepareTerminalCLIModel("gemini-4-neon-high[1m]", "low", func() error {
 		refreshes++
 		rememberCursorACPContexts(map[string]cursorACPModelContext{
 			"gemini-4-neon": {
@@ -532,30 +542,30 @@ func TestPrepareAndResolveTerminalCLIModel(t *testing.T) {
 		})
 		return nil
 	})
-	if err != nil || got != "gemini-4-neon[context=1m,reasoning_effort=high]" || refreshes != 1 {
-		t.Fatalf("PrepareTerminalCLIModel after refresh = (%q, %v, refreshes=%d), want (gemini-4-neon[context=1m,reasoning_effort=high], nil, 1)", got, err, refreshes)
+	if err != nil || got != "gemini-4-neon[context=1m,reasoning_effort=low]" || refreshes != 1 {
+		t.Fatalf("PrepareTerminalCLIModel after refresh = (%q, %v, refreshes=%d), want (gemini-4-neon[context=1m,reasoning_effort=low], nil, 1)", got, err, refreshes)
 	}
 
-	// CachedTerminalCLIModel returns resolved CLI model for cursor and empty for other kinds or unconfirmed [1m].
-	if cached := CachedTerminalCLIModel("cursor", "gemini-4-neon-high[1m]"); cached != "gemini-4-neon[context=1m,reasoning_effort=high]" {
-		t.Fatalf("CachedTerminalCLIModel(cursor) = %q, want gemini-4-neon[context=1m,reasoning_effort=high]", cached)
+	// CachedTerminalCLIModel honors explicit effort over suffix for cursor and returns empty for other kinds.
+	if cached := CachedTerminalCLIModel("cursor", "gemini-4-neon-high[1m]", "low"); cached != "gemini-4-neon[context=1m,reasoning_effort=low]" {
+		t.Fatalf("CachedTerminalCLIModel(cursor, low) = %q, want gemini-4-neon[context=1m,reasoning_effort=low]", cached)
 	}
-	if cached := CachedTerminalCLIModel("claude", "gemini-4-neon-high[1m]"); cached != "" {
+	if cached := CachedTerminalCLIModel("claude", "gemini-4-neon-high[1m]", "low"); cached != "" {
 		t.Fatalf("CachedTerminalCLIModel(claude) = %q, want empty", cached)
 	}
 
 	// ResolveTerminalRestoreModel uses persisted cliModel across restarts even when cache is cold.
 	reset()
-	if cli, ok := ResolveTerminalRestoreModel("cursor-agent", "gemini-4-neon-high[1m]", "gemini-4-neon[context=1m,reasoning_effort=high]", nil); !ok || cli != "gemini-4-neon[context=1m,reasoning_effort=high]" {
+	if cli, ok := ResolveTerminalRestoreModel("cursor-agent", "gemini-4-neon-high[1m]", "", "gemini-4-neon[context=1m,reasoning_effort=high]", nil); !ok || cli != "gemini-4-neon[context=1m,reasoning_effort=high]" {
 		t.Fatalf("ResolveTerminalRestoreModel with persisted cliModel = (%q, %v), want (gemini-4-neon[context=1m,reasoning_effort=high], true)", cli, ok)
 	}
 	// Explicit [1m] with no persisted cliModel and cold cache refuses restore when refresh is nil or fails to populate metadata.
-	if cli, ok := ResolveTerminalRestoreModel("cursor-agent", "gemini-4-neon-high[1m]", "", nil); ok || cli != "" {
+	if cli, ok := ResolveTerminalRestoreModel("cursor-agent", "gemini-4-neon-high[1m]", "", "", nil); ok || cli != "" {
 		t.Fatalf("ResolveTerminalRestoreModel unconfirmed [1m] = (%q, %v), want (\"\", false)", cli, ok)
 	}
-	// Cold backfilled restore refreshes catalog once and emits the confirmed 1M CLI override.
+	// Cold backfilled restore refreshes catalog once and honors explicit effort over the model suffix.
 	backfillRefreshes := 0
-	if cli, ok := ResolveTerminalRestoreModel("cursor-agent", "gemini-4-neon-high[1m]", "", func() error {
+	if cli, ok := ResolveTerminalRestoreModel("cursor-agent", "gemini-4-neon-high[1m]", "low", "", func() error {
 		backfillRefreshes++
 		rememberCursorACPContexts(map[string]cursorACPModelContext{
 			"gemini-4-neon": {
@@ -566,16 +576,16 @@ func TestPrepareAndResolveTerminalCLIModel(t *testing.T) {
 			},
 		})
 		return nil
-	}); !ok || cli != "gemini-4-neon[context=1m,thinking=high]" || backfillRefreshes != 1 {
-		t.Fatalf("ResolveTerminalRestoreModel backfill refresh = (%q, %v, refreshes=%d), want (gemini-4-neon[context=1m,thinking=high], true, 1)", cli, ok, backfillRefreshes)
+	}); !ok || cli != "gemini-4-neon[context=1m,thinking=low]" || backfillRefreshes != 1 {
+		t.Fatalf("ResolveTerminalRestoreModel backfill refresh = (%q, %v, refreshes=%d), want (gemini-4-neon[context=1m,thinking=low], true, 1)", cli, ok, backfillRefreshes)
 	}
 	// Non-cursor program signals "no cursor override" ("", true) so caller uses spec.Model.
-	if cli, ok := ResolveTerminalRestoreModel("claude", "claude-opus-4-6[1m]", "", nil); !ok || cli != "" {
+	if cli, ok := ResolveTerminalRestoreModel("claude", "claude-opus-4-6[1m]", "", "", nil); !ok || cli != "" {
 		t.Fatalf("ResolveTerminalRestoreModel(claude) = (%q, %v), want (\"\", true)", cli, ok)
 	}
 	// Non-1M cursor model requires no CLI override even with cold cache.
 	reset()
-	if cli, ok := ResolveTerminalRestoreModel("cursor-agent", "gemini-4-neon-high", "", nil); !ok || cli != "" {
+	if cli, ok := ResolveTerminalRestoreModel("cursor-agent", "gemini-4-neon-high", "", "", nil); !ok || cli != "" {
 		t.Fatalf("ResolveTerminalRestoreModel(cursor non-1M) = (%q, %v), want (\"\", true)", cli, ok)
 	}
 	// Explicit [1m] with no persisted cliModel resolves from warm cache when metadata confirms 1M.
@@ -587,7 +597,7 @@ func TestPrepareAndResolveTerminalCLIModel(t *testing.T) {
 			ThoughtValues:   []string{"low", "medium", "high", "xhigh"},
 		},
 	})
-	if cli, ok := ResolveTerminalRestoreModel("cursor-agent", "gemini-4-neon-high[1m]", "", nil); !ok || cli != "gemini-4-neon[context=1m,reasoning_effort=high]" {
+	if cli, ok := ResolveTerminalRestoreModel("cursor-agent", "gemini-4-neon-high[1m]", "", "", nil); !ok || cli != "gemini-4-neon[context=1m,reasoning_effort=high]" {
 		t.Fatalf("ResolveTerminalRestoreModel(cursor warm-cache 1M) = (%q, %v), want (gemini-4-neon[context=1m,reasoning_effort=high], true)", cli, ok)
 	}
 }
@@ -608,13 +618,16 @@ func TestFormatCursorTerminalCLIModelFailClosedModifiersAndThoughtIDs(t *testing
 			Has1M:         true,
 		},
 	}
-	if got, err := formatCursorTerminalCLIModel("gemini-4-neon-high[1m]", contexts); err == nil {
+	if got, err := formatCursorTerminalCLIModel("gemini-4-neon-high[1m]", "", contexts); err == nil {
 		t.Fatalf("expected error when effort cannot be encoded, got %q", got)
 	}
-	if got, err := formatCursorTerminalCLIModel("gemini-4-neon-fast[1m]", contexts); err == nil {
+	if got, err := formatCursorTerminalCLIModel("gemini-4-neon[1m]", "low", contexts); err == nil {
+		t.Fatalf("expected error when explicit effort cannot be encoded, got %q", got)
+	}
+	if got, err := formatCursorTerminalCLIModel("gemini-4-neon-fast[1m]", "", contexts); err == nil {
 		t.Fatalf("expected error when fast cannot be encoded, got %q", got)
 	}
-	if got, err := formatCursorTerminalCLIModel("gemini-4-neon[1m]", contexts); err != nil || got != "gemini-4-neon[context=1m]" {
+	if got, err := formatCursorTerminalCLIModel("gemini-4-neon[1m]", "", contexts); err != nil || got != "gemini-4-neon[context=1m]" {
 		t.Fatalf("plain 1m without variants = (%q, %v), want (gemini-4-neon[context=1m], nil)", got, err)
 	}
 }

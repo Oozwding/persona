@@ -194,7 +194,7 @@ func (n *Node) agentResumeArgv(spec agentLaunch, id string) (argv []string, ok b
 		return nil, false
 	}
 	_, program, isWork := workAgent(spec.Agent)
-	if spec.CLIModel, ok = cursor.ResolveTerminalRestoreModel(program, spec.Model, spec.CLIModel, nil); !ok {
+	if spec.CLIModel, ok = cursor.ResolveTerminalRestoreModel(program, spec.Model, spec.Effort, spec.CLIModel, nil); !ok {
 		return nil, false
 	}
 	return n.resumeArgv("", func(q func(string) string) string {
@@ -280,7 +280,7 @@ func (n *Node) reportResume(ctx context.Context, h *herdrHost, pane string, spec
 		guard = launchhook.EnvVar
 	}
 	if _, program, _ := workAgent(spec.Agent); spec.CLIModel == "" {
-		spec.CLIModel, _ = cursor.ResolveTerminalRestoreModel(program, spec.Model, "", n.refreshCursorCatalog(ctx, spec.Launcher))
+		spec.CLIModel, _ = cursor.ResolveTerminalRestoreModel(program, spec.Model, spec.Effort, "", n.refreshCursorCatalog(ctx, spec.Launcher))
 	}
 	argv, ok := n.agentResumeArgv(spec, spec.ID)
 	if !ok && guard != "" && (restore.ByCodexStart() || spec.Managed || n.managedLauncher(spec.Launcher)) {

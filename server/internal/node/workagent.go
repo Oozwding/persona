@@ -368,7 +368,7 @@ func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id
 	n.bindPaneSeen(pane, id, time.Now)
 	n.reclaimer().NameTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
 	return panes.WriteCurrent(id, n.resolveAlias, func(id string) {
-		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, CLIModel: cursor.CachedTerminalCLIModel(kind, model), Effort: effort, Mode: mode, ID: id})
+		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, CLIModel: cursor.CachedTerminalCLIModel(kind, model, effort), Effort: effort, Mode: mode, ID: id})
 	})
 }
 
@@ -813,13 +813,16 @@ func (o cursorWorkAgentStartOwner) prepare(ctx context.Context, launcher, model,
 	if err != nil {
 		return workAgentStartSettings{}, err
 	}
-	cliModel, err := cursor.PrepareTerminalCLIModel(resolved, o.n.refreshCursorCatalog(ctx, launcher))
+	cliModel, err := cursor.PrepareTerminalCLIModel(resolved, effort, o.n.refreshCursorCatalog(ctx, launcher))
 	if err != nil {
 		return workAgentStartSettings{}, sessionexec.Refusal("cursor_1m_terminal_unavailable", err.Error(), nil)
 	}
 	mode = cmp.Or(mode, o.n.cursorDefaultPermissionMode())
 	o.n.cursor.EnsureHooksForLaunch(o.n.cursorHookSettings(), o.n.logf) // the pane reports its conversation from the first event
-	return workAgentStartSettings{model: resolved, cliModel: cliModel, mode: mode}, nil
+	if cliModel == resolved {
+		effort = ""
+	}
+	return workAgentStartSettings{model: resolved, cliModel: cliModel, effort: effort, mode: mode}, nil
 }
 func (o cursorWorkAgentStartOwner) beforeType(pane, cwd string) {
 	o.n.cursor.NoteLaunch(pane, cwd, time.Now())
