@@ -10,6 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
@@ -21,7 +24,6 @@ import (
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
@@ -177,7 +179,7 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 	if err != nil {
 		return models.StartAgent{}, err
 	}
-	cp := rolepipeline.TaskReadonlyMode(resolved, t.ownerApproved, func() string { return t.startReadonlyMode(s.settings(ctx).Permissions.Readonly()) })
+	cp := rolepipeline.TaskReadonlyMode(resolved, t.ownerApproved, func() string { return "" })
 	t.Resolved = &cp
 	if pick != nil {
 		t.tierChoice = pick
@@ -271,7 +273,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		p.Candidates = prev.cloneCandidates()
 	}
 	p.TaskID = t.TodoID
-	ctx = context.WithValue(ctx, placementKey{}, p)
+	ctx = withPlacement(ctx, p)
 	defer func() { s.finishPlanPlacement(ctx, p, t, mid, sid, err) }()
 	t.startedAgent = ""
 	t.deferredStart, t.dispatchTarget = nil, nil
@@ -290,7 +292,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if (t.HandoffID != "" || t.HandoffOperationID != "") && (t.Permission != "" || t.Readonly) {
 		t.preservePermission = true
 	}
-	t.normalizeReadonlyPermission(s.settings(ctx).Permissions.Readonly())
+	t.normalizeReadonlyPermission()
 	settledPermission := t.Permission
 	if err := t.normalizeMachinePolicy(); err != nil {
 		return "", "", err
@@ -431,7 +433,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		return "", "", &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(s.lang(ctx), "assistant-tasks.start_replay_requires_update")}
 	}
 	if t.reconnectReplay {
-		if todo, ok := s.todoNow(t.TodoID); !ok || !todoWaitsForStart(todo, t.Queue.QueuedAt) {
+		if todo, ok := s.book().Now(t.TodoID); !ok || !todobook.TodoWaitsForStart(todo, t.Queue.QueuedAt) {
 			return "", "", db.ErrTodoCompleted
 		}
 	}
@@ -499,7 +501,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			t.Permission = settledPermission
 		} else {
 			t.Permission = *t.CallerPermission // a different runtime settles from the caller's value, not an earlier try's mode
-			t.normalizeReadonlyPermission(s.settings(ctx).Permissions.Readonly())
+			t.normalizeReadonlyPermission()
 		}
 	}
 	if mode := dispatchcap.TaskWorkspaceMode(t.Capability, resolved, t.CallerPermission, t.Readonly); mode != "" && !t.preservePermission {
@@ -509,6 +511,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	t.Model = resolved.EffectiveModel()
 	configuredMode := resolved.ConfiguredLegacyMode()
 	delete(params, "permission_mode")
+	if err := s.holdToPlan(ctx, todobook.Todo{}, t, resolved, fit, params); err != nil {
+		return "", "", err
+	} else if params["permission_mode"] == proto.ModePlan {
+		t.Permission, t.preservePermission = proto.ModePlan, true
+	}
 	if !t.preservePermission {
 		t.Permission = dispatchcap.TaskDefault(fit, t.Readonly, t.Permission, configuredMode, nil)
 	}
@@ -617,11 +624,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		t.rememberKind = false
 		s.trustKinds(ctx, []PlanTask{*t})
 	}
-	if t.grantSchedule != "" { // "let this scheduled task start these": the same kind, the schedule's own (#8045)
-		id := t.grantSchedule
-		t.grantSchedule = ""
-		s.grantScheduleKind(ctx, id, *t)
-	}
 	effectiveAgyMode := ""
 	if t.AgyMode != nil {
 		effectiveAgyMode = strings.TrimSpace(*t.AgyMode)
@@ -677,7 +679,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	cfg := s.settings(ctx)
 	slim := t.Role != roleLeader && cfg.Prompt.WorkerSlim()
-	current, ok := s.todoNow(t.TodoID)
+	current, ok := s.book().Now(t.TodoID)
 	investigation := t.Readonly || t.MultiIssueReport || ok && current.Supervision != nil && !current.Supervision.Investigation.UnreportedEmpty()
 	var rules []string
 	if investigation && !slim {
@@ -789,7 +791,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		return pText, nil
 	}
 	if t.TodoID != "" {
-		if current, ok := s.todoNow(t.TodoID); ok && len(current.Images) > 0 {
+		if current, ok := s.book().Now(t.TodoID); ok && len(current.Images) > 0 {
 			rows, err := s.todoImageContents(ctx, current)
 			if err != nil {
 				return "", "", err
@@ -905,10 +907,12 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		expectID = newStartSessionID()
 		params["session_id"] = expectID
 	}
-	s.setPlanThen(ctx, m.ID, params, t.Capability)
-	if assistantwire.TaskEnforcesReadonly(t.Readonly, t.Resolved) {
-		params["enforce_readonly"] = true
+	if t.spawnedSubagent && t.Permission == proto.ModePlan && !t.Readonly {
+		parent, _ := s.resolvedLaunchFor(ctx, m.ID, string(resolved.ParentSession))
+		resolved.PlanThen = dispatchcap.WorkspacePlanThen(parent.PlanThen)
+		params["plan_then"] = resolved.PlanThen
 	}
+	s.setPlanThen(ctx, m.ID, params, t.Capability)
 	if len(t.ToolEnv) > 0 {
 		params["tool_env"] = maps.Clone(t.ToolEnv)
 	}
@@ -973,9 +977,13 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		prompt = builtPrompt
 		params["prompt"] = prompt
-		todo, _ := s.todoNow(t.TodoID)
-		taskSrcMachine, taskSrcSessions := "", []string{t.Supervisor, supervisorOf(todo), todo.Origin}
+		todo, _ := s.book().Now(t.TodoID)
+		taskSrcMachine, taskSrcSessions := "", []string{t.Supervisor, todobook.SupervisorOf(todo), todo.Origin}
 		if spawn, ok := ctx.Value(taskSpawnLaunchKey{}).(assistantwire.LaunchCallerInput); ok {
+			resolved.LegacyMode, resolved.BoundaryConstraints = t.Permission, t.BoundaryConstraints
+			if err := s.checkChildStart(ctx, spawn.ParentMachine, spawn.ParentSession, resolved, params); err != nil {
+				return err
+			}
 			taskSrcMachine, taskSrcSessions = s.canonical(spawn.ParentMachine), append([]string{spawn.ParentSession}, taskSrcSessions...)
 		}
 		s.autonomyEngine().PropagateAndAttachTaskTaint(ctx, taskSrcMachine, taskSrcSessions, todo.InboxItem, facts.Origin, carried.dispatch.Inspect(builtPrompt), params, time.Now())
@@ -1079,8 +1087,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		} else {
 			parent := t.Supervisor
 			if parent == "" {
-				todo, _ := s.todoNow(t.TodoID)
-				parent = cmp.Or(supervisorOf(todo), todo.Origin)
+				todo, _ := s.book().Now(t.TodoID)
+				parent = cmp.Or(todobook.SupervisorOf(todo), todo.Origin)
 			}
 			meta.ParentKind, meta.ParentMachine, meta.ParentSession = todoCustodyParent(parent)
 		}
@@ -1303,7 +1311,7 @@ func (s *Service) updatePlanTask(ctx context.Context, planID string, i int, t Pl
 // questions wait in (taskapp.StartWithCodexRoute).
 func (s *Service) startWithCodexRoute(todoID, agent string, params map[string]any, start func() error, asksInTerminal func()) error {
 	return taskapp.StartWithCodexRoute(todoID, agent, params, start, asksInTerminal, func() bool {
-		task, ok := s.todoNow(todoID)
+		task, ok := s.book().Now(todoID)
 		return ok && task.DoneAt == nil
 	}, func(err error) bool { return refusedWith(err, proto.CodeCodexEffortTerminal) })
 }
@@ -1365,18 +1373,15 @@ func (s *Service) taskDispatchSpace(ctx context.Context, supervisor string) stri
 // direction lead whose pin it follows and whether it skips the model defaults. resolvePlanTask starts t with it and
 // fallbackTaskLauncher judges the computers t could start on with it, so the two never disagree on the launcher.
 func (s *Service) planTaskLaunchReq(ctx context.Context, t *PlanTask) models.LaunchResolveReq {
-	launcher, model, perm := t.Launcher, t.Model, t.Permission
+	launcher, model := t.Launcher, t.Model
 	if t.defaulted {
 		launcher = ""
 		if t.callerPick != nil && t.callerPick.Model == "" {
 			model = ""
 		}
 	}
-	if t.CallerPermission != nil && !t.preservePermission {
-		perm = *t.CallerPermission
-	}
 	return models.LaunchResolveReq{
-		Draft:      assistantwire.LaunchDraftInput{Machine: t.Machine, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: t.Tier, Runtime: t.Runtime, Channel: t.Channel, Launcher: launcher, Model: model, Effort: t.Effort, Speed: t.Speed, Capability: t.Capability, LegacyPermissionMode: perm, ReadonlyWork: t.Readonly, PipelineReview: t.pipelineReview, Todo: t.TodoID},
+		Draft:      assistantwire.LaunchDraftInput{Machine: t.Machine, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: t.Tier, Runtime: t.Runtime, Channel: t.Channel, Launcher: launcher, Model: model, Effort: t.Effort, Speed: t.Speed, Capability: t.Capability, LegacyPermissionMode: dispatchcap.AskedPermission(t.CallerPermission, t.Permission, t.preservePermission), ReadonlyWork: t.Readonly, PipelineReview: t.pipelineReview, Todo: t.TodoID},
 		EntryPoint: "task_plan", Space: s.taskDispatchSpace(ctx, t.Supervisor), DirectionID: s.taskPinDirection(ctx, t), TaskDispatch: true,
 		SkipModelDefaults: t.LauncherDefaultModel, RequireLauncher: t.Pool != "",
 		ExcludeFamilies: slices.Clone(t.ExcludeFamilies), ExcludeLauncher: t.turn1SkipLauncher, ExcludeModel: t.turn1SkipModel,
@@ -1426,7 +1431,11 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 	if t.Resolved != nil && !t.Resolved.SameExplicitChoicesForModel(resolved, t.Model) {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, errors.New("resolved launch drifted from explicit preflight choices")
 	}
-	cp, params := rolepipeline.TaskReadonlyMode(resolved, t.ownerApproved, func() string { return t.startReadonlyMode(s.settings(ctx).Permissions.Readonly()) }), map[string]any{}
+	cp, params := rolepipeline.TaskReadonlyMode(resolved, t.ownerApproved, func() string { return "" }), map[string]any{}
+	if t.spawnedSubagent {
+		cp.ReadonlyMode = ""
+		cp.LegacyMode = t.Permission
+	}
 	t.Resolved = &cp
 	s.models().ApplyResolvedToParams(ctx, cp, params, agent)
 	return cp, pick, agent, params, nil

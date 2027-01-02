@@ -12,6 +12,7 @@ import (
 	"time"
 
 	hostpkg "github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
@@ -22,7 +23,7 @@ import (
 type runtimeUnseenFixture struct {
 	n      *Node
 	rt     *fakeRuntime
-	h      *runtimeConn
+	h      *runtimeowner.Conn
 	id     string
 	path   string
 	params json.RawMessage
@@ -40,7 +41,7 @@ func newRuntimeUnseenFixture(t *testing.T) *runtimeUnseenFixture {
 	n, _ := runtimeNode(t)
 	path := sdkTranscript(t, n, sdkSession, "ready")
 	rt := dialRuntime(t, n, dshHello())
-	ready := n.runtimes.ready()
+	ready := n.runtimes.Ready()
 	if len(ready) != 1 {
 		t.Fatalf("runtime connections = %d, want 1", len(ready))
 	}
@@ -58,8 +59,14 @@ func (f *runtimeUnseenFixture) call(method string) runtimeUnseenAnswer {
 
 func (f *runtimeUnseenFixture) mutateEcho(t *testing.T, change func(*transcriptindex.EchoRecord)) {
 	t.Helper()
-	f.n.echoes.MutateRecordForTest(f.id, "m1", change)
-	t.Fatal("no echo record for m1")
+	found := false
+	f.n.echoes.MutateRecordForTest(f.id, "m1", func(r *transcriptindex.EchoRecord) {
+		found = true
+		change(r)
+	})
+	if !found {
+		t.Fatal("no echo record for m1")
+	}
 }
 
 // ambiguous makes one ordinary runtime send fail in doubt, then gives its echo record transcript evidence that the
@@ -76,17 +83,17 @@ func (f *runtimeUnseenFixture) ambiguous(t *testing.T) {
 	if answer := f.call("session.send"); !answer.handled || !sessionexec.MaybeDelivered(answer.err) {
 		t.Fatalf("ordinary send = %+v, want an ambiguous reply", answer)
 	}
-	base := f.n.echoBase(f.id)
+	base := f.n.messages().Base(f.id)
 	f.mutateEcho(t, func(r *transcriptindex.EchoRecord) {
-		r.In, r.AfterSeq, r.History = base.in, base.seq, base.history
+		r.In, r.AfterSeq, r.History = base.In(), base.Seq(), base.History()
 	})
 	turnEnd := strings.Replace(echoTurnEndLine(time.Now()), "older", "a1", 1)
 	appendEchoTestLine(t, f.path, turnEnd)
 	f.n.mu.Lock()
 	seedLiveAgent(f.n, f.id, hostpkg.Agent{Agent: "claude", AgentStatus: proto.StatusIdle, Cwd: "/w/app"})
 	f.n.mu.Unlock()
-	if check := f.n.checkEcho(context.Background(), f.id, "m1"); check.state != proto.EchoKnownUnseen {
-		t.Fatalf("echo state = %s, want known_unseen", check.state)
+	if check := f.n.messages().Check(context.Background(), f.id, "m1"); check.State() != proto.EchoKnownUnseen {
+		t.Fatalf("echo state = %s, want known_unseen", check.State())
 	}
 	if got := len(f.rt.got("session.send")); got != 1 {
 		t.Fatalf("ordinary runtime calls = %d, want 1", got)
@@ -160,7 +167,7 @@ func TestRuntimeHandleSendUnseen(t *testing.T) {
 	t.Run("changed attempt on recheck refuses without forwarding", func(t *testing.T) {
 		f := newRuntimeUnseenFixture(t)
 		f.ambiguous(t)
-		lock, err := f.n.execution().InputTurn(context.Background(), f.id, &f.n.starts, f.n.books().Switches())
+		lock, err := f.n.execution().InputTurn(context.Background(), f.id, &f.n.sessionLaunch, f.n.books().Switches())
 		if err != nil {
 			t.Fatal(err)
 		}

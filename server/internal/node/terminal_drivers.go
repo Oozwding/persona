@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
@@ -39,7 +40,7 @@ func (n *Node) AppInput(ctx context.Context, id string, msg inputwire.Message, s
 	}
 	if route, ok := sessionexec.RouteFrom(ctx); !ok || route.Kind != proto.SessionRouteTerminal {
 		if n.externalCodex(id) {
-			if n.codexResumableIn(ctx, id, nil) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
+			if n.handoff().Resumable(ctx, id, n.inspectList(nil)) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
 				return true, termflow.StoppedRefusal(id)
 			}
 			return true, telemetry.NodeSendOf(ctx).Via("codex_app").Handed(n.codexPool.SendInput(ctx, id, msg.Text, msg.Images, steer))
@@ -75,7 +76,7 @@ func (n *Node) DesktopInput(ctx context.Context, id string, msg inputwire.Messag
 }
 
 func (n *Node) RuntimeInput(ctx context.Context, id string, msg inputwire.Message, opts inputwire.SendOptions) (bool, error) {
-	if _, ok := engineRuntimes[n.StartKind(ctx)]; ok {
+	if runtimeowner.IsEngine(n.StartKind(ctx)) {
 		return true, telemetry.NodeSendOf(ctx).Via("runtime").Handed(n.continueInRuntime(ctx, id, msg.Text, msg.Images, string(opts.ClientMsgID)))
 	}
 
@@ -84,7 +85,7 @@ func (n *Node) RuntimeInput(ctx context.Context, id string, msg inputwire.Messag
 
 func (n *Node) ResumeInput(ctx context.Context, id string, msg inputwire.Message, opts inputwire.SendOptions, skills string) error {
 	r := n.resumeWith(id, opts)
-	fresh := n.freshFork(id)
+	fresh := n.sessionLaunch.Branches(&n.mu, n.state).Pending(id)
 	s, err := n.start(ctx, r.cwd, r.launcher, "", id, r.workspaceID, r.mode, r.effort, r.tab, "", "", r.execution)
 	if err != nil {
 		if fresh {
@@ -92,7 +93,7 @@ func (n *Node) ResumeInput(ctx context.Context, id string, msg inputwire.Message
 		}
 		return err
 	}
-	n.forkStarted(id)
+	n.sessionLaunch.Branches(&n.mu, n.state).Started(id)
 	// start returns early when Claude comes up blocked (a dialog of its own): the text would answer it.
 	if err := n.terminalInput().Check(ctx, s.PaneID, n.cli("claude"), inputwire.SendOptions{}); err != nil {
 		return err
@@ -111,16 +112,20 @@ func (n *Node) InputAccess(ctx context.Context, id string) error {
 		return assistantguest.ErrAgent
 	}
 
-	return n.relay().Recheck(ctx, id, n.sessionList)
+	return n.relay().Recheck(ctx, id, n.listing().List)
 }
 
 func (n *Node) AssistantInput(id string) bool {
 	return n.isAssistantSession(id) || n.runtimeAssistant(id)
 }
 
-func (n *Node) RequiresResume(id string) bool { return n.codexPath(id) != "" || n.traexPath(id) != "" }
+func (n *Node) RequiresResume(id string) bool {
+	return n.identityReader().Path(id) != "" || n.traexPath(id) != ""
+}
 
-func (n *Node) CanOpen(id string) bool { return n.freshFork(id) || n.desktopSession(id) }
+func (n *Node) CanOpen(id string) bool {
+	return n.sessionLaunch.Branches(&n.mu, n.state).Pending(id) || n.desktopSession(id)
+}
 
 func (n *Node) HasHistory(id string) bool {
 	return n.claudeTranscript(id, true) != "" || n.RequiresResume(id)
@@ -148,12 +153,12 @@ func (n *Node) CanInterject(id string) bool {
 	if !n.runtimeAssistant(id) {
 		return false
 	}
-	h, _, ok := n.runtimes.belongs(id)
-	return ok && h != nil && h.traits().companionSteer
+	h, _, ok := n.runtimes.Belongs(id)
+	return ok && h != nil && h.Traits().CompanionSteer
 }
 
 func (n *Node) InterruptNative(ctx context.Context, id, kind string) (bool, error) {
-	if h, _, ok := n.runtimes.belongs(id); ok && h != nil {
+	if h, _, ok := n.runtimes.Belongs(id); ok && h != nil {
 		return true, n.assistantInterruptRuntime(ctx, id, "a2a_urgent", "urgent_delivery")
 	}
 	if n.codexPool.Joined(id) || n.externalCodex(id) {

@@ -48,11 +48,13 @@ func TestReviewSlotConcurrencyAndDelivery(t *testing.T) {
 	var mu sync.Mutex
 	var signals []supervisequeue.Signal
 	h := Host{
-		update: func(_ context.Context, id string, guard func(book.Todo) bool, edit func(*book.Supervision) bool, _ ...db.TodoSupervisionGuard) (book.Supervision, bool, error) {
+		write: func(_ context.Context, id string, w book.ReviewSlotWrite) (bool, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			changed := id == parent.ID && guard(parent) && edit(parent.Supervision)
-			return *parent.Supervision.Clone(), changed, nil
+			if id != parent.ID {
+				return false, nil
+			}
+			return w.Apply(parent, parent.Supervision)
 		},
 		link: func(_ context.Context, id, mid, sid, cwd, agent, via string) error {
 			now := time.Now()
@@ -154,12 +156,12 @@ func TestReviewLaunchParams(t *testing.T) {
 	if err := prepare(); err != nil {
 		t.Fatal(err)
 	}
-	if params["model"] != "requested" || params["channel"] != "gateway" || params["enforce_readonly"] != true || !strings.Contains(params["prompt"].(string), "Verify checklist") {
+	if params["model"] != "requested" || params["channel"] != "gateway" || params["enforce_readonly"] != nil || !strings.Contains(params["prompt"].(string), "Verify checklist") {
 		t.Fatal(params)
 	}
-	r.ReadonlyMode = "prompt"
+	r.Capability = "workspace"
 	if prepare() == nil {
-		t.Fatal("accepted prompt-only restriction")
+		t.Fatal("accepted non-readonly capability")
 	}
 }
 

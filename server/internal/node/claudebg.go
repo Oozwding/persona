@@ -16,12 +16,14 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ccplugin"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -127,9 +129,9 @@ func (n *Node) recoverPaneActivity(rows []proto.Session, procs []claudeProc, pas
 		// the same revision.
 		if s.Rev > 0 {
 			path := n.transcriptPathIn(s.SessionID, pass)
-			if st, err := pass.files().stat(path); err == nil && st.Size() == s.Rev {
-				m := n.meta(path, st)
-				s.SetQueue(m.queue, m.queueInternal)
+			if st, err := pass.files().Stat(path); err == nil && st.Size() == s.Rev {
+				m := n.metadata().Read(path, st)
+				s.SetQueue(m.Tail().Queue, m.Tail().QueuedInternal)
 			}
 		}
 		delete(pending, c.SessionID)
@@ -175,14 +177,14 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 		}
 		proc := claudeEvidence(c)
 		p := n.transcriptPathIn(id, pass)
-		var m quickMeta // stays empty before the first transcript
+		var m metadata.Meta // stays empty before the first transcript
 		read := false
 		updatedAt, rev := claude.OutsideUpdatedAt(proc), int64(0)
 		if p != "" {
-			st, err := pass.files().stat(p)
+			st, err := pass.files().Stat(p)
 			if err == nil {
-				m, read = n.meta(p, st), true
-				updatedAt, rev = lastUsed(m, st), st.Size()
+				m, read = n.metadata().Read(p, st), true
+				updatedAt, rev = metadata.LastUsed(m, st), st.Size()
 			} else if !os.IsNotExist(err) {
 				continue
 			}
@@ -207,8 +209,8 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 			}
 		}
 		s := proto.Session{
-			SessionID: id, Cwd: c.Cwd, Status: status, Agent: "claude", Title: m.title, SourceKind: source,
-			Model: n.shownModel(id, m.model), LastText: snippet(m.lastText), UpdatedAt: updatedAt, Rev: rev, AgentSurface: m.surface,
+			SessionID: id, Cwd: c.Cwd, Status: status, Agent: "claude", Title: m.Tail().Title, SourceKind: source,
+			Model: n.shownModel(id, m.Tail().Model), LastText: metadata.Snippet(m.Tail().LastText), UpdatedAt: updatedAt, Rev: rev, AgentSurface: m.Tail().Surface,
 		}
 		if source == "" {
 			s = claude.UnboundRow(s)
@@ -219,8 +221,8 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 		}
 		listed[id] = true
 		s.Capabilities, s.ReadOnlyReason = claude.OutsideCapabilities(proc)
-		plugin := claude.NewBgPluginCaps(n.ccPluginInput(id, c.pid), n.ccPluginSettingsCapable(id, c.pid), n.ccPluginPermissionsCapable(id, c.pid),
-			n.ccPluginClassicPassedOver(id, c.pid), n.ccPlugins.interruptCapable(id, c.pid))
+		plugin := claude.NewBgPluginCaps(n.ccPlugins.Session(id, c.pid, time.Now()) != nil, n.ccPlugins.SettingsCapable(id, c.pid, time.Now()), n.ccPlugins.PermissionsCapable(id, c.pid, time.Now()),
+			n.ccPlugins.ClassicPassedOver(id, c.pid, time.Now()), n.ccPlugins.InterruptCapable(id, c.pid, time.Now()))
 		s = plugin.Apply(s, proc)
 		if pane := outsidePane(c); pane != "" {
 			livePanes[pane] = true // its dialog read is kept while the claude lives
@@ -239,8 +241,8 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 		if archived && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) {
 			runtimeextras.SettleDownstreamArchived(&s)
 		}
-		hasCard := n.activeAskTable().Active(id) || n.ccPlugins.hasActivePermission(id)
-		asked := s.Capabilities.Send && s.PaneID == "" && n.cx.hasOutsideAsk(id)
+		hasCard := n.flow.Asks().Active(id) || n.approvalLedger().HasActive(id)
+		asked := s.Capabilities.Send && s.PaneID == "" && n.questionBook.HasOutsideAsk(id)
 		// Reconcile the pane-less held records before deriving the card capability.
 		held := s.PaneID == "" && n.heldConfirmed(id, c)
 		if hasCard || asked || held {
@@ -254,21 +256,21 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 			}
 		}
 		if s.Cwd == "" {
-			s.Cwd = m.cwd
+			s.Cwd = m.Tail().Cwd
 		}
 		// The transcript's title first, then a chosen name, then the first message.
 		if s.Title == "" && c.NameSource != "derived" {
 			s.Title = c.Name
 		}
-		untitled(&s, m)
+		metadata.Untitled(&s, m)
 		if s.Title == "" {
 			s.Title = c.Name
 		}
 		if read {
 			n.setSessionContext(&s, m)
-			n.orcaHeads.note(id, m.first, p) // a worker Orca dispatched
+			n.orcaHeads.note(id, m.Tail().First, p) // a worker Orca dispatched
 		}
-		if m.agentIntroduced || index.Scheduled[id] || transcript.ClaudeOneShot(c.Entrypoint) && source != proto.SourceClaudeDesktop {
+		if m.Tail().AgentIntroduced || index.Scheduled[id] || transcript.ClaudeOneShot(c.Entrypoint) && source != proto.SourceClaudeDesktop {
 			s.SetAgentIntroduced(true)
 		}
 		if c.pid > 0 {
@@ -283,20 +285,20 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 		var level string
 		var observedAt time.Time
 		if source == proto.SourceClaudeDesktop {
-			if observed, pid := n.ccPlugins.observedEffort(id); pid != 0 && pid == c.pid {
+			if observed, pid := n.ccPlugins.ObservedEffort(id, time.Now()); pid != 0 && pid == c.pid {
 				level, observedAt = observed.Level, time.UnixMilli(observed.AtMS)
 			}
 		}
 		s.PermissionMode, s.Effort = n.currentModesWithEffort(id, m, level, observedAt)
 		if read {
-			s.ModelFallback = m.modelFallback
-			m.putActivity(&s)
-			m.turnErr.set(&s)
+			s.ModelFallback = m.Tail().ModelFallback
+			m.PutActivity(&s)
+			m.Failure().Set(&s)
 			if status == proto.StatusWorking || status == proto.StatusBlocked {
-				s.SetQueue(m.queue, m.queueInternal)
+				s.SetQueue(m.Tail().Queue, m.Tail().QueuedInternal)
 			}
-			s.WokeByTask = m.wake
-			s.Loop, s.Goal, s.Plan = m.loop, m.goal, m.plan
+			s.WokeByTask = m.Tail().Wake
+			s.Loop, s.Goal, s.Plan = m.Loop(), m.Goal(), m.Plan()
 			n.setBackground(&s, m)
 		}
 		n.backgroundWatch.Settle(&s, n.backgroundClaudes)
@@ -403,14 +405,14 @@ func (n *Node) sendOutsideOf(ctx context.Context, id, text string, images []prot
 	}
 	// The owner's message goes in as their input through Persona's plugin when it has it; otherwise through the inbox.
 	if owner != nil && forced == "" && priority == peerNext {
-		took, why := n.ccPluginSend(ctx, c, id, text)
+		took, why := n.deliverOutsideInput(ctx, c, id, text)
 		if took {
 			log.Printf("send %s: claude %d (%s) took it as the user's input through Persona's plugin", id, c.pid, c.Entrypoint)
 			noteWait()
-			owner.as, owner.reason = deliveredUserInput, ""
+			owner.as, owner.reason = peer.DeliveredUserInput, ""
 			return true, nil
 		}
-		owner.as, owner.reason = deliveredRelayed, why
+		owner.as, owner.reason = peer.DeliveredRelayed, why
 	}
 	if slash {
 		// A missing, outdated or refusing plugin must not relay a command as text.
@@ -526,8 +528,8 @@ func peerSessionModeAt(ctx context.Context, n *Node, c claudeProc, id string) st
 	var mode string
 	var at time.Time
 	if path, st := claude.NewestTranscript(configDir, id); st != nil {
-		m := n.metaNow(path, st)
-		mode, at = claude.TranscriptMode(path, st.Size(), m.mode, m.modeAt, m.modeFromHead)
+		m := n.metadata().Fresh(path, st)
+		mode, at = claude.TranscriptMode(path, st.Size(), m.Tail().Mode, m.Tail().ModeAt, m.Tail().ModeFromHead)
 	}
 	if claude.LaunchDecidesMode(claudeEvidence(c), mode, at) {
 		if args, err := processArgv(c.pid); err == nil {
@@ -623,7 +625,7 @@ func (n *Node) InterruptOutside(ctx context.Context, id string) (handled bool, e
 		return false, nil
 	}
 	owner := ownerDeliveryOf(ctx) != nil
-	if owner && c.Status == "busy" && n.ccPluginInterrupt(ctx, c, id) {
+	if owner && c.Status == "busy" && n.pluginDelivery.Interrupt(ctx, &n.ccPlugins, id, c.pid, func(id string) bool { now, ok := n.outsideClaude(id); return ok && now.Status == "busy" }) {
 		return true, nil
 	}
 	p, has := peerOf(c)
@@ -760,7 +762,7 @@ func (c claudeCLI) canBypass(s *proto.Session, pass *listRound) bool {
 func (c claudeCLI) toolLoop(s *proto.Session, pass *listRound) {
 	s.ToolLoop = c.n.toolLoopOfIn(s.SessionID, pass)
 }
-func (c claudeCLI) desktopArchived(id string) bool { return c.n.offlineDesktopArchived(id) }
+func (c claudeCLI) desktopArchived(id string) bool { return c.Offline().Desktop().Archived(id) }
 
 func (c claudeCLI) contextSources(s *proto.Session, detail bool) (profile, transcriptPath string, tools, deferred []string) {
 	n := c.n
@@ -779,9 +781,9 @@ func (c claudeCLI) contextSources(s *proto.Session, detail bool) (profile, trans
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if transcriptPath != "" {
-		deferred = n.transcriptMetaCache.Metas().Value(transcriptPath).contextStats.DeferredMCPTools()
+		deferred = n.transcriptMetaCache.Metas().Value(transcriptPath).Tail().ContextStats.DeferredMCPTools()
 	}
-	return profile, transcriptPath, n.assistantState.ctxTools[s.SessionID], deferred
+	return profile, transcriptPath, n.processes.ContextTools(s.SessionID), deferred
 }
 
 // claudePaneRow is the row of a live Claude Code pane.
@@ -809,8 +811,8 @@ func (r claudePaneRow) settled() {
 	r.n.atRest(r.id, r.s.Status)
 }
 
-func (r claudePaneRow) said(m quickMeta) (title, model string) {
-	r.meta.turnOpen = m.claudeTurn // Claude stores its open turn separately from Codex.
+func (r claudePaneRow) said(m metadata.Meta) (title, model string) {
+	r.meta = r.meta.WithTurnOpen(m.Tail().ClaudeTurn) // Claude stores its open turn separately from Codex.
 	return r.listedPane.said(m)
 }
 
@@ -825,4 +827,22 @@ func (r claudePaneRow) merge() {
 
 func (r claudePaneRow) decorated() {
 	r.n.adoptClaudeTerminalModel(&r.s, r.meta, r.pass) // a /model confirmed in it (#34074)
+}
+
+// A plugin that was installed when Claude started may still be reconnecting.
+func (n *Node) deliverOutsideInput(ctx context.Context, c claudeProc, id, text string) (bool, string) {
+	if n.ccPlugins.Session(id, c.pid, time.Now()) == nil {
+		if time.Since(n.boot.node) > peer.PluginRejoinWindow || c.dir == "" || !n.pluginInstalledFor(filepath.Dir(c.dir)) ||
+			!n.pluginDelivery.Rejoined(ctx, &n.ccPlugins, id, c.pid) {
+			return false, peer.RelayNoPlugin
+		}
+	}
+	return n.pluginDelivery.Send(ctx, &n.ccPlugins, id, c.pid, c.Status, text, n.TranscriptPath)
+}
+
+func (n *Node) pluginInstalledFor(dir string) bool {
+	if n.pluginInstalled != nil {
+		return n.pluginInstalled(dir)
+	}
+	return ccplugin.InstalledFor(n.claudePluginStatus(), dir)
 }

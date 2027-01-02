@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp"
@@ -29,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -37,6 +40,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/telemetry"
@@ -51,9 +55,8 @@ import (
 // which only reaches an agent herdr detects.
 
 const (
-	cursorAgent             = "cursor"
-	agyAgent                = "agy"
-	workAgentPaneLockPrefix = "run-agent-in-pane:"
+	cursorAgent = "cursor"
+	agyAgent    = "agy"
 )
 
 // workAgent is one such agent: its herdr name, and the program a start types when the launcher is the agent itself.
@@ -70,7 +73,7 @@ func (n *Node) workAgentPlanStartAllowed(ctx context.Context, kind, launcher str
 		return false
 	}
 	if kind == agyAgent {
-		return n.agyPlanStartAllowed(ctx, launcher, argv)
+		return n.reportLaunch().AgyPlanStartAllowed(ctx, launcher, argv, n)
 	}
 	return true
 }
@@ -100,7 +103,7 @@ func agyEffortModel(model, effort string) string {
 
 func (n *Node) agyPaneStartModel(ctx context.Context, launcher, model, effort string) (string, error) {
 	managedModel := ""
-	if !shellLauncherNames()[launcher] {
+	if !runtimeowner.ShellLauncherNames()[launcher] {
 		if managed, ok := n.managed.Launcher(launcher); ok {
 			managedModel = managed.Model
 		}
@@ -148,16 +151,16 @@ func (n *Node) agyAutoModeUnavailable(launcher string) bool {
 		return false
 	}
 	name := cmp.Or(launcher, agyAgent)
-	h := n.runtimes.launcherRuntime(name)
+	h := n.runtimes.LauncherRuntime(name)
 	if h == nil && name != agyAgent {
-		h = n.runtimes.launcherRuntime(agyAgent)
+		h = n.runtimes.LauncherRuntime(agyAgent)
 	}
 	if h == nil {
 		return false
 	}
-	l, ok := h.launcherNamed(name)
+	l, ok := h.LauncherNamed(name)
 	if !ok && name != agyAgent {
-		l, ok = h.launcherNamed(agyAgent)
+		l, ok = h.LauncherNamed(agyAgent)
 	}
 	return ok && l.PermissionModes != 0 && !slices.Contains(l.PermissionModes.List(), "auto")
 }
@@ -202,7 +205,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 	before := n.sessionsBefore(kind == piAgent && nodekit.VisitorFrom(ctx))
 	herdrName, program, ok := workAgent(kind)
 	if !ok {
-		return nil, unsupportedAgentTypeError(kind)
+		return nil, agentexec.UnsupportedAgentTypeError(kind)
 	}
 	if err := orch.Validate(); err != nil {
 		return nil, sessionexec.Refusal("invalid_orchestrator_model", err.Error(), nil)
@@ -222,7 +225,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 	if adoptedPane(ctx) == nil {
 		// Keep another start from taking this pane while its command or cleanup is still in flight. The adopted caller
 		// holds the same lock (runAgentInPane); acquiring it again here would deadlock.
-		unlock := n.execution().Writes().Take(workAgentPaneLockPrefix + pane)
+		unlock := n.execution().Writes().Take(startflow.PaneLockPrefix + pane)
 		defer unlock()
 		// The tab may have been claimed or adopted before the lock was acquired. Recheck instead of typing over its agent,
 		// using only this pane's host: a successful answer from another host cannot prove this pane is empty.
@@ -289,7 +292,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 		done()
 		return nil, n.abandonStart(ctx, created, kind, err)
 	}
-	id = n.noteWorkAgent(ctx, launch, pane, id, cwd, launcher, kind, model, effort, mode, promptTitle(prompt))
+	id = n.noteWorkAgent(ctx, launch, pane, id, cwd, launcher, kind, model, effort, mode, metadata.PromptTitle(prompt))
 	if autoDegraded {
 		n.setAutoDegraded(id, true)
 	}
@@ -306,7 +309,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 		}
 	}
 	var session *proto.Session
-	panes.WriteCurrent(id, n.resolveAlias, func(id string) { session = n.sessionFor(id, agent) }) // the look may be the scan that names it
+	panes.WriteCurrent(id, n.ResolveAlias, func(id string) { session = n.sessionFor(id, agent) }) // the look may be the scan that names it
 	session.Agent = herdrName
 	if autoDegraded {
 		session.AutoDegraded = true
@@ -336,7 +339,7 @@ func (n *Node) workAgentStartCommand(ctx context.Context, launch host.Launcher, 
 func (n *Node) finishPiStart(ctx context.Context, launch host.Launcher, created *host.Created, cwd, launcher, model, prompt string, done func(), before map[string]bool) (*proto.Session, error) {
 	pane := created.Pane.String()
 	id, err := light.WaitForExtension(ctx, piResumeWait, func() (string, bool) {
-		id := n.runtimes.sessionInPane(pane, n.ownPane)
+		id := n.runtimes.SessionInPane(pane, n.ownPane)
 		return id, id != ""
 	})
 	if id == "" {
@@ -350,12 +353,12 @@ func (n *Node) finishPiStart(ctx context.Context, launch host.Launcher, created 
 	if err := n.refreshHosts(ctx); err != nil {
 		return nil, err
 	}
-	_, owner, live := n.runtimes.rowOf(id)
+	_, owner, live := n.runtimes.RowOf(id)
 	if before != nil {
-		if !live || owner.agent() != piAgent || owner.remoteAgent() || owner.isDaemon() {
+		if !live || owner.Agent() != piAgent || owner.RemoteAgent() || owner.IsDaemon() {
 			return nil, nodekit.ErrVisitorMismatch
 		}
-		if err := assistantguest.ClaimVisitor(n.state, id, before, recordwire.VisitorStart{}, runtimeIDRe.MatchString(id)); err != nil {
+		if err := assistantguest.ClaimVisitor(n.state, id, before, recordwire.VisitorStart{}, runtimeowner.ValidID(id)); err != nil {
 			return nil, err
 		}
 	}
@@ -385,10 +388,10 @@ func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id
 	if len(startTitle) > 0 {
 		title = startTitle[0]
 	}
-	id = n.state.StartWorkAgent(id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, model, effort, mode, title, sourceproxy.SafeIfSet(sourceproxy.SourceFrom(ctx)))
-	n.bindPaneSeen(pane, id, time.Now)
+	id = n.state.StartWorkAgent(id, n.ResolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, model, effort, mode, title, sourceproxy.SafeIfSet(sourceproxy.SourceFrom(ctx)))
+	n.BindPaneSeen(pane, id, time.Now)
 	n.reclaimer().NameTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
-	return panes.WriteCurrent(id, n.resolveAlias, func(id string) {
+	return panes.WriteCurrent(id, n.ResolveAlias, func(id string) {
 		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, Effort: effort, Mode: mode, ID: id})
 	})
 }
@@ -417,7 +420,7 @@ func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited
 			detail := lastLines(screen, 12)
 			if herdrName == agyAgent {
 				// Post-dispatch registration timeout (#24107): the tab was opened and the start command typed, so this is
-				// not the pre-dispatch agy_companion_offline refusal ("Nothing ran", node/starthost.go). The dedicated
+				// not the pre-dispatch agy_companion_offline refusal ("Nothing ran", node/launch_host.go). The dedicated
 				// agy_start_timeout code lets the hub word the failure accurately and render the bridge's deterministic
 				// reason as last_error; the recent pane lines stay in the node message as the detail.
 				reason := n.agyBridgeLastError()
@@ -696,7 +699,7 @@ func (o agyPaneOwner) Submit(ctx context.Context, id string, req inputwire.Messa
 	clientMsgID := string(opts.ClientMsgID)
 	if clientMsgID != "" && !nodeassistant.IsSyntheticSegmentMsgID(clientMsgID) {
 		after := n.agyEchoBase(id, a.PaneID)
-		if err := n.sendWithEcho(cmp.Or(req.EchoSession, id), clientMsgID, rawText, len(req.Images), after, req.Source, nil, send); err != nil {
+		if err := n.messages().SendWithSource(cmp.Or(req.EchoSession, id), clientMsgID, rawText, len(req.Images), after, req.Source, nil, send); err != nil {
 			return false, err
 		}
 	} else if err := send(); err != nil {
@@ -832,12 +835,12 @@ func (o cursorWorkAgentStartOwner) prepare(ctx context.Context, launcher, model,
 		return workAgentStartSettings{}, err
 	}
 	mode = cmp.Or(mode, o.n.cursorDefaultPermissionMode())
-	o.n.ensureCursorHooksForLaunch() // cursorhooks.go: the pane reports its conversation from the first event
+	o.n.cursor.EnsureHooksForLaunch(o.n.cursorHookSettings(), o.n.logf) // the pane reports its conversation from the first event
 	// The concrete model names the effort, so none is recorded beside it.
 	return workAgentStartSettings{model: resolved, mode: mode}, nil
 }
 func (o cursorWorkAgentStartOwner) beforeType(pane, cwd string) {
-	o.n.noteCursorLaunch(pane, cwd, time.Now()) // before the command: only what this Cursor reports counts (cursor_pane.go)
+	o.n.cursor.NoteLaunch(pane, cwd, time.Now()) // before the command: only what this Cursor reports counts
 }
 func (o cursorWorkAgentStartOwner) beforeFirstMessage(ctx context.Context, pane string) {
 	o.n.waitCursorReady(ctx, pane) // its input box first (workagent_first.go)

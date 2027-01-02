@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -171,7 +171,7 @@ func (s *Service) isReadonlyTaskSession(ctx context.Context, machine, sid string
 	}
 	for _, plan := range plans {
 		if plan.State == planStarted && slices.ContainsFunc(plan.Tasks, func(t PlanTask) bool {
-			return t.TodoID == todo.ID && assistantwire.TaskEnforcesReadonly(t.Readonly, t.Resolved)
+			return t.TodoID == todo.ID && t.Readonly
 		}) {
 			return true, nil
 		}
@@ -208,7 +208,7 @@ func (s *Service) confirmAgentPermissionMode(ctx context.Context, machine, self 
 		ix.Cwd = conv.Cwd
 	}
 	r, err := s.Ask(withCard(ctx, cardSecretForm), ix)
-	if errors.Is(err, errUserSpoke) {
+	if errors.Is(err, cardanswer.ErrUserSpoke) {
 		return "The user wrote in the conversation instead of confirming: nothing changed.", false, nil
 	}
 	if err != nil {
