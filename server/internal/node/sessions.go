@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
@@ -157,7 +159,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	}
 	agyConversations, agyRuntimeIDs, liveAgyPanes, liveBusyAgy := agyPanes(rows)
 
-	for _, s := range n.starts.listed(seen) { // starting.go
+	for _, s := range n.sessionLaunch.Listed(seen) { // starting.go
 		n.decorateIn(&s, pass)
 		out = append(out, s)
 		seen[s.SessionID] = true
@@ -312,7 +314,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	// inside the 30-minute TTL (a resend wrote a fresh JSONL and the process exited), that real row wins with its
 	// status, last reply and revision; inserting the idle snapshot first would mark the id seen and shadow the real
 	// offline record's state, reply and version (#24951).
-	for _, s := range n.assistantState.settledCompactions.Rows(now) {
+	for _, s := range n.processes.SettledCompactions().Rows(now) {
 		if seen[s.SessionID] {
 			continue
 		}
@@ -524,7 +526,7 @@ func (n *Node) livePaneRow(ctx context.Context, r *listedPane) {
 		s.AsksRead = true
 	}
 	r.steps.merge()
-	if n.codexBlocked(id) {
+	if n.CodexBlocked(id) {
 		markCodexConflict(s)
 	}
 	if !s.Assistant && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) && r.steps.archived() {
@@ -593,7 +595,7 @@ func (n *Node) claudeTranscriptOpen(id, path string, pass *listRound) bool {
 
 // decorateIn puts on a row what the node keeps of its session (pass nil: every lookup is fresh).
 func (n *Node) decorateIn(s *proto.Session, pass *listRound) {
-	s.AlsoOpenIn = n.alsoOpenIn(s.SessionID) // live in another host too (ownership.go)
+	s.AlsoOpenIn = n.AlsoOpenIn(s.SessionID) // live in another host too (ownership.go)
 	if s.PaneID != "" && s.Host == "" {
 		s.Host = host.ParsePane(s.PaneID).Kind // the host it runs in (#2576)
 	}
@@ -603,11 +605,11 @@ func (n *Node) decorateIn(s *proto.Session, pass *listRound) {
 		s.SetEngineHistory(st.EngineHistory()) // sessionexec/switchflow/move.go
 	}
 	pc, _ := n.ccPlugins.Compaction(s.SessionID)
-	n.hooks.ApplyIdleCompaction(s, pc.Started, pc.Pid, pc.ProcStart, peer.PluginCompactionTTL, func() { n.ccPlugins.EndCompaction(s.SessionID, pc.Pid) }, func() bool { return n.claudeTranscriptOpen(s.SessionID, "", pass) }, processAlive, time.Now())
+	n.flow.Turns().ApplyIdleCompaction(s, pc.Started, pc.Pid, pc.ProcStart, peer.PluginCompactionTTL, func() { n.ccPlugins.EndCompaction(s.SessionID, pc.Pid) }, func() bool { return n.claudeTranscriptOpen(s.SessionID, "", pass) }, processAlive, time.Now())
 	n.processes.ShowMark(n.recoveryRecords(), s) // node-owned recovery marker, and the shipped fallback-card projection (#7824)
-	n.decorateAssistantExitError(s)
+	n.processes.DecorateExitError(s)
 	if hasState && st.TaskExecution() {
-		classifyTaskTurnFailure(s)
+		nodeassistant.ClassifyTaskTurnFailure(s)
 	}
 	s.SetPendingChanges(n.switching().Waits(s, st, hasState))
 	if s.Launcher == "" {
@@ -644,9 +646,9 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (record.View, 
 			s.Title, s.TitleManual, s.TitleSource = st.InheritedTitle(), true, proto.TitleSourceManual
 		}
 		s.SetCreationID(cmp.Or(st.TodoCreationID(), record.LegacyTodoCreationID(st.CreationID())))
-		s.OffLauncher = n.offLauncher(s.SessionID) // its claude not started by Persona's command (offlauncher.go)
+		s.OffLauncher = n.OffLauncher(s.SessionID) // its claude not started by Persona's command (offlauncher.go)
 		if st.TaskExecution() {
-			classifyTaskTurnFailure(s)
+			nodeassistant.ClassifyTaskTurnFailure(s)
 		}
 		if managesModel {
 			// the model last asked for: a pick made in the app since it started (a switch, a launcher switch's model),
@@ -736,7 +738,8 @@ func (n *Node) pollAgents(ctx context.Context) {
 			if backoff.Skip(h.Kind(), now, kicked[h.Kind()]) {
 				continue
 			}
-			if n.hostDue(h.Kind(), last[h.Kind()], kicked[h.Kind()]) {
+			sig, _ := n.watcherSignal(h.Kind())
+			if termherdr.Due(n.hosts, &n.panes, sig, h.Kind(), last[h.Kind()], kicked[h.Kind()]) {
 				due = append(due, h)
 			}
 		}
@@ -919,8 +922,8 @@ func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 		s.Model = n.codexPool.ModelNow(id, c, thread, s.Model)
 		s.Capabilities.Model = proto.Bool(true)
 	}
-	n.codexEffortRow(id, &s.Efforts, &s.Effort, rollout) // joined on its app-server: its effort (codex_effort.go)
-	n.codexTerminalRow(id, s, rollout)                   // on the terminal route: typed /model (codex_terminal_modes.go)
+	n.codexEffortRow(id, &s.Efforts, &s.Effort, rollout)          // joined on its app-server: its effort (codex_effort.go)
+	n.terminalModes().TerminalRow(id, s, rollout.terminalFacts()) // on the terminal route: typed /model (codex_terminal_modes.go)
 	n.codexPool.SpeedRow(s)
 	if s.ServiceTier == "" {
 		s.ServiceTier = rollout.speed.Tier

@@ -332,7 +332,7 @@ func orcaNode(t *testing.T) (*Node, *fakeHerdr, *orcarttest.Fake, *fakeProcs, st
 	h.scan = procs.scan
 	n.hosts = host.NewRegistry(h)
 	n.eng.name = proto.EngineOrca
-	t.Cleanup(n.starts.close) // before the fake Orca runtime closes
+	t.Cleanup(n.sessionLaunch.Close) // before the fake Orca runtime closes
 	return n, f, o, procs, home
 }
 
@@ -508,7 +508,7 @@ func herdrNode(t *testing.T, concurrent ...bool) (*Node, *fakeHerdr, string) {
 		cancel()           // assertions are finished; do not wait out recovery on a fake that never writes a transcript
 		n.firstWait.Wait() // before restoring waits or closing the socket used by an in-flight check
 	})
-	t.Cleanup(n.starts.close) // before firstWait, caches and the fake socket: starts can still use all of them
+	t.Cleanup(n.sessionLaunch.Close) // before firstWait, caches and the fake socket: starts can still use all of them
 	return n, f, home
 }
 
@@ -853,35 +853,29 @@ func hcHost(hc *fakeHC) *termherdr.CoreHost {
 // withPaneShell makes the shell herdr opens panes with shell for the test (TestMain: zsh).
 func withPaneShell(t *testing.T, shell string) {
 	t.Helper()
-	old := herdrPaneShell
-	herdrPaneShell = func() string { return shell }
-	t.Cleanup(func() { herdrPaneShell = old })
+	old := termherdr.PaneShell
+	termherdr.PaneShell = func() string { return shell }
+	t.Cleanup(func() { termherdr.PaneShell = old })
 }
 
 func waitAsyncStart(t *testing.T, n *Node) error {
 	t.Helper()
-	rec := n.starts.get(startID)
+	rec := n.sessionLaunch.Attempt(startID)
 	if rec == nil {
 		t.Fatal("no async start")
 	}
 	select {
-	case <-rec.done:
+	case <-rec.Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("the async start did not end")
 	}
-	n.starts.mu.Lock()
-	defer n.starts.mu.Unlock()
-	return rec.err
+	return rec.Result()
 }
 
 // downHerdrNode is a node on herdr whose socket nothing serves (herdr not running), under /tmp (socket path limit).
 func downHerdrNode(t *testing.T) (*Node, string) {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "hs")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
+	dir := shortTempDir(t)
 	sock := filepath.Join(dir, "herdr", "herdr.sock")
 	n, _ := testNode(t)
 	// Its own state directory: a start writes its task instructions there, not into the package's source (#13393).
@@ -891,39 +885,29 @@ func downHerdrNode(t *testing.T) (*Node, string) {
 
 func (fl *fakeLaunch) launch(_ context.Context, bin, sock string) (<-chan error, error) {
 	fl.starts.Add(1)
-	fl.mu.Lock()
-	fl.bins = append(fl.bins, bin)
-	fl.mu.Unlock()
+
 	exited := make(chan error, 1)
 	if fl.fail != nil {
 		exited <- fl.fail
 		return exited, nil
 	}
-	go func() {
-		if fl.gate != nil {
-			<-fl.gate // a server takes a moment to listen: concurrent callers find it down meanwhile
-		}
-		serveSocket(fl.t, sock)
-	}()
+	go serveSocket(fl.t, sock)
 	return exited, nil
 }
 
 func withLaunchHerdr(t *testing.T, fl *fakeLaunch) {
 	t.Helper()
 	fl.t = t
-	prevLaunch, prevFind, prevWait := launchHerdr, findHerdr, termherdr.ReadyWait
-	launchHerdr, findHerdr, termherdr.ReadyWait = fl.launch, func(context.Context, string) string { return "/opt/test/bin/herdr" }, 3*time.Second
-	t.Cleanup(func() { launchHerdr, findHerdr, termherdr.ReadyWait = prevLaunch, prevFind, prevWait })
+	prevLaunch, prevFind, prevWait := termherdr.LaunchProcess, termherdr.Find, termherdr.ReadyWait
+	termherdr.LaunchProcess, termherdr.Find, termherdr.ReadyWait = fl.launch, func(context.Context, string) string { return "/opt/test/bin/herdr" }, 3*time.Second
+	t.Cleanup(func() { termherdr.LaunchProcess, termherdr.Find, termherdr.ReadyWait = prevLaunch, prevFind, prevWait })
 }
 
 // fakeLaunch counts starts of herdr's server and, unless fail says why not, serves its socket like a started one.
 type fakeLaunch struct {
 	t      *testing.T
 	starts atomic.Int32
-	gate   chan struct{} // a slow server opens only once the test lets it
-	fail   error         // the server exits with it
-	bins   []string
-	mu     sync.Mutex
+	fail   error // the server exits with it
 }
 
 // isEnter: c is a send_keys whose keys include enter.
@@ -982,3 +966,5 @@ func typedStarts(f *fakeHerdr, pane string) []string {
 	}
 	return out
 }
+
+func newHerdrEvents() *termherdr.Events { return termherdr.NewEvents() }

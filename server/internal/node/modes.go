@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
@@ -24,6 +25,7 @@ import (
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -46,7 +48,7 @@ func validModes(mode, effort string) error {
 	return nil
 }
 func validModesFor(launcher, mode, effort string) error {
-	return modelpool.ValidateModesForAgent(launcherAgentType(launcher), mode, effort)
+	return modelpool.ValidateModesForAgent(string(agentexec.FamilyForName(launcher)), mode, effort)
 }
 func (n *Node) validAssistantModes(ctx context.Context, launcher, mode, effort string) error {
 	return modelpool.ValidateAssistantModes(ctx, launcher, mode, effort, assistantValidationPort{n})
@@ -64,7 +66,7 @@ func (p assistantValidationPort) AssistantAgent(ctx context.Context, launcher st
 	return p.n.assistantAgent(ctx, launcher)
 }
 func (p assistantValidationPort) LauncherAgentType(name string) string {
-	return launcherAgentType(name)
+	return string(agentexec.FamilyForName(name))
 }
 func (p assistantValidationPort) SessionProc(id string) (string, bool, bool) {
 	status := p.n.Assistants().Status(id)
@@ -100,7 +102,7 @@ func (n *Node) claudeGatewayDefaultMode(ctx context.Context, launcher, cwd, conf
 		args, configDir = managed.Args, cmp.Or(configDir, launchers.ManagedSettingsEnv(managed)["CLAUDE_CONFIG_DIR"])
 	} else {
 		if launcher != "" && !agentexec.IsClaudeAgentType(launcher) {
-			if agent := launcherAgentType(launcher); agent != "" && !agentexec.IsClaudeAgentType(agent) {
+			if agent := string(agentexec.FamilyForName(launcher)); agent != "" && !agentexec.IsClaudeAgentType(agent) {
 				return ""
 			}
 			if p, err := n.keptProbe(ctx, launcher); err == nil {
@@ -142,7 +144,7 @@ func (n *Node) claudeGatewayDefaultMode(ctx context.Context, launcher, cwd, conf
 // claudeSettingsDefaultMode reads permissions.defaultMode from the settings a Claude Code started with args takes.
 func (n *Node) claudeSettingsDefaultMode(args []string, cwd, configDir string) string {
 	return claude.SettingsDefaultMode(claudeManagedSettingsFiles(),
-		[][]string{claudeManagedSettingsDirs, claudeLinuxManagedSettingsDirs}, args, cwd, configDir, n.home)
+		[][]string{secgate.ClaudeManagedSettingsDirs, secgate.ClaudeLinuxManagedSettingsDirs}, args, cwd, configDir, n.home)
 }
 func (n *Node) setAutoDegraded(id string, degraded bool) {
 	if id == "" {
@@ -223,7 +225,7 @@ func (n *Node) writeModes(id, cwd, mode, effort string, explicit, modelEffort bo
 	n.state.SaveModes(id, cwd, mode, effort, prevMode, explicit, modelEffort)
 }
 func claudeResumeRecord(st record.View) bool {
-	return modelpool.IsClaudeResumeRecord(st.AppModeExplicit(), st.Pane(), st.Launcher(), launcherAgentType(st.Launcher()), st.ExternalResume())
+	return modelpool.IsClaudeResumeRecord(st.AppModeExplicit(), st.Pane(), st.Launcher(), string(agentexec.FamilyForName(st.Launcher())), st.ExternalResume())
 }
 func (n *Node) currentModes(id string, m quickMeta) (mode, effort string) {
 	return n.currentModesWithEffort(id, m, "", time.Time{})
@@ -300,7 +302,7 @@ func (n *Node) conversationEditBlocked(id string, p *nodeassistant.Process) bool
 		return true
 	}
 	n.mu.Lock()
-	blocked := n.hookFlights.active(id) || n.recoveries().Of(id) != nil
+	blocked := n.flow.InFlight(id) || n.processes.Recoveries().Of(id) != nil
 	n.mu.Unlock()
 	if blocked || p == nil {
 		return blocked
@@ -335,7 +337,7 @@ type conversationRuntime struct {
 }
 
 func (r conversationRuntime) BarsCodexMode(ctx context.Context, execution modelswitch.Execution) bool {
-	return r.mode == proto.ModeBypass && codexModeIsReadOnly(r.st.AppMode()) || r.n.codexMainBarred(ctx, execution, r.st, r.proc)
+	return r.mode == proto.ModeBypass && codex.ModeIsReadOnly(r.st.AppMode()) || r.n.codexMainBarred(ctx, execution, r.st, r.proc)
 }
 
 // EditBlocked does not count Codex's background terminals as work, unless the mode needs a new process: that one
@@ -740,7 +742,7 @@ func (n *Node) updateTerminalModes(ctx context.Context, e *modesEdit) error {
 	if mode != "" && n.isReadonlyProtected(nil, id) {
 		return modelpool.ReadonlyModesRefused(ctx)
 	}
-	if n.codexPath(id) != "" || n.traexPath(id) != "" { // not driven through an app-server: no way to set either
+	if n.identityReader().Path(id) != "" || n.traexPath(id) != "" { // not driven through an app-server: no way to set either
 		return sessionexec.Refusal("modes_unsupported", "Codex / TRAE CLI 的会话不支持在手机上改权限模式和思考强度", nil)
 	}
 	if e.queued == nil && mode == "" {
@@ -754,7 +756,7 @@ func (n *Node) updateTerminalModes(ctx context.Context, e *modesEdit) error {
 		}
 	}
 	if e.queued == nil {
-		unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
+		unlock, err := n.execution().InputTurn(ctx, id, &n.sessionLaunch, n.books().Switches())
 		if err != nil {
 			return err
 		}
@@ -814,7 +816,7 @@ func (n *Node) updateTerminalModes(ctx context.Context, e *modesEdit) error {
 		}
 		n.state.PreservePlanThen(id, prevMode, mode)
 		n.noteModes(id, mode, "")
-		n.followClaudeResumeMode(id, mode, true) // a herdr restore resumes it in the owner's pick (#18250)
+		n.FollowClaudeResumeMode(id, mode, true) // a herdr restore resumes it in the owner's pick (#18250)
 	}
 	if effort != "" {
 		if e.queued != nil {
@@ -865,8 +867,8 @@ func (n *Node) bypassByRestart(ctx context.Context, e *modesEdit) (restarts, ans
 			return false, false, nil
 		}
 	}
-	if err := n.switching().QueueRestart(ctx, e.id, e.mode, errRestartProcessUnknown); err != nil {
-		if errors.Is(err, errRestartProcessUnknown) {
+	if err := n.switching().QueueRestart(ctx, e.id, e.mode, modelpool.ErrRestartProcessUnknown); err != nil {
+		if errors.Is(err, modelpool.ErrRestartProcessUnknown) {
 			if pane, paneErr := n.terminalRoutes().PaneFor(ctx, e.id); paneErr == nil && n.paneProcessStopped(ctx, e.id, pane) {
 				if answered, saveErr := n.saveForResume(ctx, e); saveErr != nil || answered {
 					return false, answered, saveErr
@@ -895,7 +897,7 @@ func (n *Node) stoppedClaudeLauncherOK(launcher string) bool {
 	if launcher == "" {
 		return true
 	}
-	if isDesktopLauncher(launcher) {
+	if desktopLauncher(launcher) {
 		return false
 	}
 	if h, _ := n.startRuntime(launcher); h != nil {
@@ -905,7 +907,7 @@ func (n *Node) stoppedClaudeLauncherOK(launcher string) bool {
 		a := l.AgentType()
 		return a == "" || a == "claude"
 	}
-	return launcherAgentType(launcher) == "claude"
+	return string(agentexec.FamilyForName(launcher)) == "claude"
 }
 
 // saveStoppedClaudeSettings records permission_mode, model and/or effort picks on a stopped Claude Code terminal
@@ -919,7 +921,7 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 	if !validID(id) || model == "" && mode == "" && effort == "" || notOrdinary() {
 		return false, false, nil
 	}
-	if _, outside := n.outsideClaude(id); outside || n.externalCodex(id) || n.codexPath(id) != "" || n.traexPath(id) != "" {
+	if _, outside := n.outsideClaude(id); outside || n.externalCodex(id) || n.identityReader().Path(id) != "" || n.traexPath(id) != "" {
 		return false, false, nil
 	}
 	if h, _, known := n.runtimes.Belongs(id); h != nil || known {
@@ -967,7 +969,7 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 		n.mu.Unlock()
 	}
 	if mode != "" && had {
-		n.followClaudeResumeMode(id, mode, true)
+		n.FollowClaudeResumeMode(id, mode, true)
 	}
 	forgetOfflineScan()
 	n.notifySessions()

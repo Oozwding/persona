@@ -20,7 +20,7 @@ var (
 )
 
 func (n *Node) stops() termflow.Stops {
-	state := termflow.NewStopState(switchSessions{n}, n, n, n.state, &n.panes, &n.readonlyReports, &n.inventory, n.peer != nil)
+	state := termflow.NewStopState(switchSessions{n}, n, n, n.state, &n.panes, &n.reportGrants, &n.inventory, n.peer != nil)
 	kinds := runtimeowner.EngineKinds()
 	engines := make(map[string]string, len(kinds))
 	for _, kind := range kinds {
@@ -120,7 +120,7 @@ func (n *Node) ResolveStopRuntime(ctx context.Context, id string) error {
 		n.isAssistantSession(id) || n.runtimeAssistant(id) || n.externalCodex(id) || n.switching().UnderWay(id) {
 		return nil
 	}
-	if r := n.starts.get(id); r != nil && r.ended.IsZero() {
+	if n.sessionLaunch.Starting(id) {
 		return nil
 	}
 	if _, _, held := n.agyOpenIn(id); held || n.agyHasRawPaneAttribution(conversation) {

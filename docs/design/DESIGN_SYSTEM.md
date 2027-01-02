@@ -303,7 +303,7 @@ Web uses automatic optical sizing, normal kerning, global `text-autospace: norma
 
 In `.prose-j`, tracking and line height step together from h1 through h4 (−0.025em / 1.2, −0.02em / 1.25, −0.015em / 1.3, −0.01em / 1.35). Body copy uses −0.01em / 1.7. Card titles share the body tracking. Uppercase labels at 10.5–11 px (`text-submeta`, `text-[11px]`, `text-[10.5px]`) default to +0.06em.
 
-Web replies and public shares balance headings and use pretty wrapping for body text. Conversation replies fill the chosen transcript column so their text edges align with source rows and cards; public shares and other non-chat prose keep the 65ch reading measure. Wide blocks keep the available column width, even inside lists and quotes. Headings leave more space above than below. Inline code uses 0.88em in replies and 0.875em in shares. Fenced code inherits the block size.
+Web replies and public shares balance headings, use pretty wrapping for body text and limit prose to 65ch. The Wide chat width lifts that limit in conversations, so replies fill the column the reader chose. Wide blocks keep the available column width, even inside lists and quotes. Headings leave more space above than below. Inline code uses 0.88em in replies and 0.875em in shares. Fenced code inherits the block size.
 
 Web Appearance offers interface and code font choices (#10243, #14456, #49979), independent of text size. Latin text uses metric-adjusted local fonts until the Hub-hosted Inter (normal and italic) and JetBrains Mono faces load after first paint. Other scripts keep their native fallbacks. The reading serif preset applies to rendered prose with calibrated x-height scaling (~1.07x) and +0.08 leading, loading self-hosted Source Serif 4 Variable strictly on demand (never on default sans cold loads) alongside metric-adjusted local fallbacks, while the Georgia preset still applies to the interface. Reuse settings rows, native selectors, the switch, and the chat prose and code styles. The live preview shows how the choices work together and flags possible fallback. Custom reveals an installed-family field and, on browsers that support it, a button to browse local fonts. Share choices across the owner's browsers by default, with an explicit browser override for machine-specific choices. Details in `docs/web/web.md`, “Theme color and text size”.
 
@@ -365,7 +365,7 @@ pinched at the corners. The sidebar's row group (11 px around 7 px rows with 4 p
 - The conversation kept in view over the pending cards: `voiceThreadRoom` 44 in a voice call, `cardThreadRoom` 72 over a lone question card (section 4.8, #6277).
 - The call screen (#9290, `apple/Shared/Design/VoiceTokens.swift`): `callControl` 72, a round control's disc (Mute, Speaker or Audio, Resume, End); `callAvatar` 160, the assistant's box where the Phone app shows the caller's picture (its face `callAvatarFace` of it, the voice's ring at rest `callAvatarRing`, the hold or muted mark `callAvatarBadge`), `callAvatarShare` the most of the page it takes; `callBarAvatar` 28, its small face in the return bar and the urgent call's header; `callIconTemplate` 40 at `callIconTemplateScale` 3, the system call UI's template icon (`CallIcon`). Its words (#9887 polish, `Theme.Call`): `nameLines` 2, the lines the name under the assistant takes at the regular text sizes, `nameLinesLarge` 3 from `nameLargeFrom` (xLarge) up, each shrinking to `nameShrink` 0.8 before its end is cut; `captionLines` 4, the latest caption's least room in lines, kept while it is empty or short (it takes more where the page has it). Motion: `Theme.Motion.callScreen` the screen sliding up over everything and down, `callScreenOut` how long its window stays for the slide, `callBarRoomCheck` how often the bar looks again at what is over the app.
 - The Mac's pointer over its picture in the app's VNC: at least `pointer` 22 tall, about macOS's own size (`VNCPointerArt`, #3075).
-- Widths: `readable` 560 (web chat column 1040 by default, pages 760), sidebar 340/400/480, drawer `min(0.82 x width, 380)` (Android the same).
+- Widths: `readable` 560 (web chat column 880, pages 760), sidebar 340/400/480, drawer `min(0.82 x width, 380)` (Android the same).
 - Android regular-window pages keep `Tokens.Size.splitPageMin` (400dp, matching iOS) beside a column. Where the ordinary column and page do not fit, the Assistant sidebar and Agents list overlay a full-width page with the existing scrim; a scrim tap or row pick dismisses it and the existing sidebar control reopens it. Separating hinges retain their existing safe split; compact drawers and wide-window geometry stay unchanged (`docs/android/android-design.md`, section 3.1; #9170).
 - Android's bottom bar of a page's actions stops at `Tokens.Size.readable` (560dp, the same logical width as iOS's `Theme.Size.readable`) on a wide window and is centered, in every style: the to-do page's Complete / Reopen and Hand to agent, as iOS's row of pills (#9009, #9008). The page frame alone keeps a bottom bar within `ReadingWidth` + 40dp (800dp), which left each of two buttons about 370dp wide on a tablet or an unfolded screen. The cap grows with the text size, `Tokens.Size.readable` times the font scale (at least 1) up to the page frame's limit, as the tool arguments' label column does with `box120`: a fixed 560dp cut the Japanese 「エージェントに任せる」 from 1.3 times the text size in Glass (1.5 in Brief and Board), where the uncapped bar showed it whole, and this bar has no stacked form as iOS's `StackingButtonRow` gives its row. A window narrower than the cap, a phone upright, keeps the bar's width (`docs/android/android-design.md`, section 3.1).
 - Android rich-message table columns and inline rich-text geometry: `RichTextTokens.tableColumnMinimum` 160 dp and `tableColumnMaximum` 220 dp include the cell padding and scale with the message's font size (they do not alter a table that fits the upstream renderer unchanged); `RichTextTokens` also reads generated `Tokens.Android.Size.*` dimensions (`spec/tokens/dimension-android.json`) for inline file chips (6 dp radius, 1 dp border), borderless inline-code pills (4.5 dp radius), external-link micro-arrows, soft link underlines, and Brief code/quote frames (`docs/android/android-design.md`, section 2.1).
@@ -6955,3 +6955,30 @@ Overview reuses its section rule, text roles, borders and status words for Direc
 server counts and task/Agent nesting; never calculate supervision state in the client. Omit the new section when
 older hubs omit its data or no space supervisor exists. Private rows show a generic private-space label and counts,
 without names, task trees, progress text or links. Existing light/dark theme tokens apply without a new visual style.
+
+## Show Touches screen-recording overlay (iOS, #52943)
+
+Audience: people recording an iPhone or iPad screen while testing or demonstrating Persona, not everyday Assistant users.
+The switch lives inside **Settings › About › Developing Persona** (`DevModeSection` in `apple/Persona/DevMode/DevModeViews.swift`,
+registered under `settings-appearance` in `spec/ui-governance/slots.json`), uses `SettingsSwitchRow` with `Theme.Icon.tap`,
+defaults to off (`dev.showTouches`), stays hidden until Developing Persona is enabled, and activates only while both switches
+are on (`DevMode.showTouchesInUse`).
+
+- **Tokens (`Theme.TouchOverlay` in `apple/Shared/Design/TouchOverlayTokens.swift`)**:
+  - Geometry: `40 pt` resting fingertip indicator (`dotDiameter`), `2 pt` contrasting white outer halo (`haloStrokeWidth`,
+    `haloColor`) with a subtle drop shadow (`shadowRadius: 6`, `shadowOffsetY: 1`, `shadowOpacity: 0.28`), `2.5 pt` primary
+    accent ring (`ringStrokeWidth`) using `Theme.accent`, `6 pt` white exact-center pinpoint dot (`centerDotDiameter`,
+    `centerDotColor`), and a 6-band tapered swipe trail (`trailBands: 6`, `trailMaxWidth: 12`, `trailTailWidthScale: 0.25`).
+  - Light and dark contrast: `lightFillOpacity` (`0.28`), `darkFillOpacity` (`0.38`), `ringOpacity` (`0.94`), `haloOpacity`
+    (`0.88`), `centerDotOpacity` (`0.96`), and `trailMaxOpacity` (`0.55`). Colors re-resolve live on interface-style changes.
+  - Motion, sampling and bounds: `0.10 s` press-in settle from `1.18×` to `1.0×` (`pressDuration`, `pressInitialScale`),
+    `0.28 s` trail lifetime (`trailLifetime`), `0.22 s` release fade-out to `0.84×` (`fadeDuration`, `releaseFinalScale`),
+    bounded to `24` samples per finger (`maxTrailPoints`) with `2 pt` distance coalescing (`minSampleDistance`) and a `60 s`
+    orphan safety timeout (`staleActiveTimeout`) for dropped callbacks while live stationary presses stay active via heartbeat.
+- **Reduce Motion**: when `UIAccessibility.isReduceMotionEnabled` is on, both the press-in and release scale transitions are
+  omitted (`scale` stays `1.0`) while the tap indicator and fading trail remain visible for recordings.
+- **Non-intercepting and zero-idle behavior**: the CoreAnimation overlay (`TouchOverlayWindow` at `.alert + 100`,
+  `TouchOverlayController` in `apple/Persona/DevMode/TouchOverlayController.swift`) sets `isUserInteractionEnabled = false`,
+  returns `nil` from `hitTest(_:with:)`, never becomes key, hides itself from VoiceOver, and forwards status-bar and
+  orientation rules via `ToastWindowStatusBar` and `AppOrientation.mask`. While disabled no windows, recognizers, observers,
+  or display links exist; while enabled and idle, the `CADisplayLink` stops and the overlay window stays hidden.
