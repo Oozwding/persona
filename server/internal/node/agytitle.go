@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -21,13 +22,13 @@ func (n *Node) agyPaneTitleIn(s *proto.Session, conversation string, pass *agyRo
 		panebind.StandInTitle,
 		transcript.IsStartScriptTitle,
 		func(string) (proto.Session, bool) {
-			r, _, ok := n.runtimes.rowOf(cmp.Or(n.agyPrefixForRoot(n.agyRootKnownFor(conversation)), agyAgent+"-") + conversation)
+			r, _, ok := n.runtimes.RowOf(cmp.Or(n.agyPrefixForRoot(n.agyRootKnownFor(conversation)), agyAgent+"-") + conversation)
 			return r, ok
 		},
 		func() string { return n.agyNativeTitleIn(conversation, pass) },
 		func() string {
 			if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok {
-				return promptTitle(u.First())
+				return metadata.PromptTitle(u.First())
 			}
 			return ""
 		},

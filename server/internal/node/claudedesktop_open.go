@@ -4,6 +4,9 @@ import (
 	"context"
 	"log"
 	"strings"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
@@ -101,7 +104,7 @@ func (n *Node) probeDesktopClaude(cur string) desktop.DesktopOpenProbe {
 	if hasPeer {
 		reachable, inbox = peerReachable(peer), claudepeer.InboxExists(peer.Socket())
 	}
-	return desktop.NewDesktopOpenProbe(true, n.ccPluginInput(cur, c.pid), hasPeer, reachable, inbox)
+	return desktop.NewDesktopOpenProbe(true, n.ccPlugins.Session(cur, c.pid, time.Now()) != nil, hasPeer, reachable, inbox)
 }
 
 // wentOnKey marks a send that already went on from an earlier transcript (sendWentOn): it goes on once at most.
@@ -125,7 +128,7 @@ func (n *Node) desktopWentOn(ctx context.Context, id string) string {
 func (n *Node) sendWentOn(ctx context.Context, id, cur, text string, images []proto.Image, opts inputwire.SendOptions) error {
 	log.Printf("send %s: its desktop session went on in %s", id, cur)
 	n.transferDesktopSettings(id, cur)
-	ctx = context.WithValue(context.WithValue(ctx, startHostKey{}, ""), wentOnKey{}, id)
+	ctx = context.WithValue(startflow.DefaultHost(ctx), wentOnKey{}, id)
 	return n.sender().Send(ctx, cur, text, images, opts)
 }
 
@@ -133,7 +136,7 @@ func (n *Node) transferDesktopSettings(oldID, newID string) {
 	if oldID == "" || newID == "" || oldID == newID {
 		return
 	}
-	n.ccPlugins.moveQueuedSettings(oldID, newID)
+	n.ccPlugins.MoveQueuedSettings(oldID, newID)
 	n.mu.Lock()
 	n.settings.TransferModelEffort(oldID, newID)
 	n.mu.Unlock()
