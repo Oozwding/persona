@@ -269,9 +269,15 @@ function SkillsForManager({
                 })}
               </span>
             </div>
-            {pinnedSummaries.items.some((it) => it.status !== "included") && (
+            {pinnedSummaries.items.some((it) => it.status === "truncated" || it.status === "over_budget") && (
               <p className="mt-1 text-submeta text-orange" data-pinned-skill-warning="">
                 {t("settings-v2.cap_skill_summaries_truncated_hint")}
+              </p>
+            )}
+            {/* An unavailable summary was never read, so the byte budget is not why it is missing. */}
+            {pinnedSummaries.items.some((it) => it.status === "unavailable") && (
+              <p className="mt-1 text-submeta text-ink-3" data-pinned-skill-unavailable="">
+                {t("settings-v2.cap_skill_summaries_unavailable_hint")}
               </p>
             )}
           </div>

@@ -38,6 +38,7 @@ import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
 import { getState, reset } from "../../lib/store";
 import { toast } from "../../ui/atoms";
 import { SettingsAdvancedReveal } from "../settings/SettingsParts";
+import type { PinnedSkillStatus, PinnedSkillSummaries } from "./capabilities-api";
 import { SettingsV2Shell } from "./SettingsV2Shell";
 import { SkillsPage } from "./SkillsPage";
 
@@ -106,6 +107,7 @@ function installHubFetch(opts?: {
   onVisibilityPut?: (body: Record<string, unknown>) => Promise<Response> | Response | undefined;
   onMcpPut?: (body: Record<string, unknown>) => Promise<Response> | Response | undefined;
   onCliCapabilities?: (launcher: string | null, machineId: string | null) => Promise<Response> | Response | undefined;
+  pinnedSkillSummaries?: PinnedSkillSummaries;
   onInspect?: (params: URLSearchParams) => Promise<Response> | Response | undefined;
   onExtensions?: (manager: string | null) => Promise<Response> | Response | undefined;
   extPinOverride?: string;
@@ -484,7 +486,7 @@ function installHubFetch(opts?: {
             { path: "~/.claude.json", status: "read" },
             { path: ".mcp.json", status: "missing" },
           ],
-          pinned_skill_summaries: {
+          pinned_skill_summaries: opts?.pinnedSkillSummaries ?? {
             bytes: 3072,
             limit_bytes: 8192,
             item_limit_bytes: 2048,
@@ -562,6 +564,7 @@ function installHubFetch(opts?: {
           machine: "Mac Studio",
           skills: [
             { name: "persona-builtin", description: "Persona shared builtin skill", source: "builtin" },
+            ...(opts?.pinnedSkillSummaries ? [{ name: "persona-office", description: "Office document helper", source: "builtin" }] : []),
           ],
         });
       }
@@ -1846,6 +1849,112 @@ describe("Settings v2 SkillsPage", () => {
     expect(host.querySelector('[data-cli-local-mcp="local-postgres"]')?.textContent).toContain("postgres-mcp");
     expect(host.querySelector('[data-cli-config-file="~/.claude.json"]')?.textContent).toContain("Read");
     expect(host.querySelector('[data-cli-config-file=".mcp.json"]')?.textContent).toContain("Missing");
+  });
+
+  describe("pinned skill summary hints (#35344)", () => {
+    const BUDGET_HINT = "Some pinned skill summaries were truncated or exceeded the injection budget.";
+    const UNAVAILABLE_HINT = "Some pinned skill summaries could not be read and were not added to the conversation.";
+    const report = (...items: [name: string, status: PinnedSkillStatus, bytes: number][]): PinnedSkillSummaries => ({
+      bytes: items.reduce((total, [, , bytes]) => total + bytes, 0),
+      limit_bytes: 8192,
+      item_limit_bytes: 2048,
+      items: items.map(([name, status, bytes]) => ({ name, status, bytes })),
+    });
+    const renderReport = async (pinnedSkillSummaries: PinnedSkillSummaries) => {
+      installHubFetch({ pinnedSkillSummaries });
+      history.replaceState(null, "", "/settings?tab=skills");
+      await act(async () => {
+        root.render(
+          <Suspense fallback={null}>
+            <SettingsV2Shell onToggleSidebar={() => {}} />
+          </Suspense>,
+        );
+      });
+      await flush();
+    };
+    const badge = (name: string) => host.querySelector(`[data-shared-skill-summary-status="${name}"]`)?.textContent;
+
+    it.each<{
+      name: string;
+      summaries: PinnedSkillSummaries;
+      used?: string;
+      budget: boolean;
+      unavailable: boolean;
+      badges: [builtin?: string, office?: string];
+    }>([
+      {
+        name: "every summary unavailable at 0 B",
+        summaries: report(["persona-builtin", "unavailable", 0], ["persona-office", "unavailable", 0]),
+        used: "0 B / 8.0 KB", budget: false, unavailable: true, badges: ["Summary unavailable", "Summary unavailable"],
+      },
+      {
+        name: "one summary unavailable with a non-zero total",
+        summaries: report(["persona-builtin", "unavailable", 0], ["persona-office", "included", 1024]),
+        used: "1.0 KB / 8.0 KB", budget: false, unavailable: true, badges: ["Summary unavailable"],
+      },
+      {
+        name: "an unavailable summary with non-zero bytes of its own",
+        summaries: report(["persona-builtin", "unavailable", 1024]),
+        used: "1.0 KB / 8.0 KB", budget: false, unavailable: true, badges: ["Summary unavailable"],
+      },
+      {
+        name: "a truncated summary",
+        summaries: report(["persona-builtin", "truncated", 2048]),
+        used: "2.0 KB / 8.0 KB", budget: true, unavailable: false, badges: ["Truncated"],
+      },
+      {
+        name: "an over-budget summary at 0 B",
+        summaries: report(["persona-builtin", "over_budget", 0]),
+        used: "0 B / 8.0 KB", budget: true, unavailable: false, badges: ["Over budget"],
+      },
+      {
+        name: "truncated and unavailable summaries together",
+        summaries: report(["persona-builtin", "truncated", 2048], ["persona-office", "unavailable", 0]),
+        used: "2.0 KB / 8.0 KB", budget: true, unavailable: true, badges: ["Truncated", "Summary unavailable"],
+      },
+      {
+        name: "every summary included",
+        summaries: report(["persona-builtin", "included", 1024], ["persona-office", "included", 1024]),
+        used: "2.0 KB / 8.0 KB", budget: false, unavailable: false, badges: [],
+      },
+      { name: "an empty report", summaries: report(), budget: false, unavailable: false, badges: [] },
+    ])("explains $name by status", async ({ summaries, used, budget, unavailable, badges }) => {
+      await renderReport(summaries);
+
+      // The visible sentences come first: they are what the user reads, whatever marks the elements.
+      expect(host.textContent?.includes(BUDGET_HINT)).toBe(budget);
+      expect(host.textContent?.includes(UNAVAILABLE_HINT)).toBe(unavailable);
+
+      const budgetHint = host.querySelector("[data-pinned-skill-warning]");
+      const unavailableHint = host.querySelector("[data-pinned-skill-unavailable]");
+      expect(budgetHint?.textContent).toBe(budget ? BUDGET_HINT : undefined);
+      expect(unavailableHint?.textContent).toBe(unavailable ? UNAVAILABLE_HINT : undefined);
+      if (budgetHint) expect(budgetHint.classList.contains("text-orange")).toBe(true);
+      if (unavailableHint) {
+        expect(unavailableHint.classList.contains("text-ink-3")).toBe(true);
+        expect(unavailableHint.classList.contains("text-orange")).toBe(false);
+      }
+
+      expect(host.querySelector("[data-pinned-skill-bytes]")?.textContent).toBe(used);
+      expect([badge("persona-builtin"), badge("persona-office")]).toEqual([badges[0], badges[1]]);
+      for (const name of ["persona-builtin", "persona-office"]) {
+        expect(host.querySelector(`[data-testid="shared-skill-inspect-${name}"]`)).not.toBeNull();
+        expect(host.querySelector(`[role="switch"][aria-label="Always load summary for skill ${name}"]`)).not.toBeNull();
+      }
+    });
+
+    it.each([
+      ["en", "Summary unavailable", UNAVAILABLE_HINT],
+      ["zh-Hans", "摘要不可用", "部分常驻技能摘要无法读取，未注入对话。"],
+      ["ja", "要約利用不可", "一部の常駐スキル要約は読み取れなかったため、会話に注入されていません。"],
+    ])("names the summary, not the skill, as unavailable in %s", async (language, label, hint) => {
+      await initI18n(language);
+      await renderReport(report(["persona-builtin", "unavailable", 0]));
+
+      expect(badge("persona-builtin")).toBe(label);
+      expect(host.querySelector("[data-pinned-skill-unavailable]")?.textContent).toBe(hint);
+      expect(host.querySelector("[data-pinned-skill-warning]")).toBeNull();
+    });
   });
 
   it("confirms tool loading changes before saving and reloads after a stale setting", async () => {
